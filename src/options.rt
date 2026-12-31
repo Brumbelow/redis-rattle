@@ -5,62 +5,90 @@
 use crate::error::{Error, Result};
 use std::time::Duration;
 
-#[derive(Clone)]
-pub struct Options {
+#[derive(Clone, Debug, PartialEq)]
+pub enum Address {
     /// A host and port, such as `localhost:6379`.
-    pub address: String,
+    Tcp(String),
+    /// The path of a Unix socket.
+    Unix(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Protocol {
+    /// RESP3 if the server knows it, and otherwise RESP2.
+    Newest,
+    Resp2,
+    Resp3,
+}
+
+#[derive(Clone, Debug)]
+pub struct Options {
+    pub address: Address,
     pub user: Option<String>,
     pub password: Option<String>,
     pub database: u32,
-    /// How long to wait for the connection, and then for each read and write. None waits for ever.
+    /// What `client_list` calls the connection.
+    pub name: Option<String>,
+    pub protocol: Protocol,
+    /// How long to wait for the connection, and then for each read and write. None waits for ever. A command that has
+    /// its own timeout, such as `blpop`, gets that much longer.
     pub timeout: Option<Duration>,
+    /// How often to try to connect. A command is never sent twice.
+    pub attempts: u32,
+    /// The wait after the first failed attempt. Each wait after it is twice as long.
+    pub retry_delay: Duration,
     /// The longest reply to accept.
     pub most_bytes: usize,
 }
 
 impl Options {
+    /// Options for a host and port, such as `localhost:6379`.
     pub fn new(address: &str) -> Options {
+        Options::at(Address::Tcp(address.to_string()))
+    }
+
+    pub fn unix(path: &str) -> Options {
+        Options::at(Address::Unix(path.to_string()))
+    }
+
+    fn at(address: Address) -> Options {
         Options {
-            address: address.to_string(),
+            address,
             user: None,
             password: None,
             database: 0,
+            name: None,
+            protocol: Protocol::Newest,
             timeout: Some(Duration::from_secs(5)),
+            attempts: 1,
+            retry_delay: Duration::from_millis(50),
             most_bytes: 1 << 30,
         }
     }
 
-    /// Reads `redis://[[user]:password@]host[:port][/database]`.
+    /// Reads `redis://[[user]:password@]host[:port][/database]` or `unix://[[user]:password@]/path`. Behind a `?`,
+    /// `db`, `user`, `pass`, `client_name`, `protocol` and `timeout`, in seconds, set the rest, with `&` between them.
     pub fn parse(url: &str) -> Result<Options> {
-        let rest = match url.strip_prefix("redis://") {
-            Some(rest) => rest,
-            None if url.starts_with("rediss://") => return Err(Error::Address("TLS isn't supported")),
-            None => return Err(Error::Address("it has to start with redis://")),
+        let (rest, settings) = match url.split_once('?') {
+            Some(parts) => parts,
+            None => (url, ""),
+        };
+        let (rest, is_unix) = match (rest.strip_prefix("redis://"), rest.strip_prefix("redis+unix://")) {
+            (Some(rest), _) => (rest, false),
+            (_, Some(rest)) => (rest, true),
+            _ => match rest.strip_prefix("unix://") {
+                Some(rest) => (rest, true),
+                None if rest.starts_with("rediss://") => return Err(Error::Address("TLS isn't supported")),
+                None => return Err(Error::Address("it has to start with redis:// or unix://")),
+            },
         };
         let (login, place) = match rest.rsplit_once('@') {
             Some((login, place)) => (Some(login), place),
             None => (None, rest),
         };
-        let (host, database) = match place.split_once('/') {
-            Some((host, database)) => (host, database),
-            None => (place, ""),
-        };
-        if host.is_empty() {
-            return Err(Error::Address("it has no host"));
-        }
-        let has_port = match host.rfind(':') {
-            Some(colon) => !host[colon..].contains(']'),
-            None => false,
-        };
-        let mut options = Options::new(host);
-        if !has_port {
-            options.address.push_str(":6379");
-        }
-        if !database.is_empty() {
-            options.database = match database.parse::<u32>() {
-                Ok(number) => number,
-                Err(_) => return Err(Error::Address("the database isn't a number")),
-            };
+        let mut options = if is_unix { Options::unix(&unescape(place)?) } else { Options::parse_host(place)? };
+        if is_unix && !place.starts_with('/') {
+            return Err(Error::Address("the socket's path has to start with /"));
         }
         if let Some(login) = login {
             let (user, password) = match login.split_once(':') {
@@ -72,8 +100,66 @@ impl Options {
             }
             options.password = Some(unescape(password)?);
         }
+        for setting in settings.split('&') {
+            if !setting.is_empty() {
+                options.set(setting)?;
+            }
+        }
         Ok(options)
     }
+
+    fn parse_host(place: &str) -> Result<Options> {
+        let (host, database) = match place.split_once('/') {
+            Some((host, database)) => (host, database),
+            None => (place, ""),
+        };
+        if host.is_empty() {
+            return Err(Error::Address("it has no host"));
+        }
+        let has_port = match host.rfind(':') {
+            Some(colon) => !host[colon..].contains(']'),
+            None => false,
+        };
+        let mut options = Options::new(&if has_port { host.to_string() } else { format!("{host}:6379") });
+        if !database.is_empty() {
+            options.database = number(database)?;
+        }
+        Ok(options)
+    }
+
+    fn set(&mut self, setting: &str) -> Result<()> {
+        let (name, value) = match setting.split_once('=') {
+            Some((name, value)) => (name, unescape(value)?),
+            None => return Err(Error::Address("a setting without a value")),
+        };
+        match name {
+            "db" => self.database = number(&value)?,
+            "user" | "username" => self.user = Some(value),
+            "pass" | "password" => self.password = Some(value),
+            "client_name" => self.name = Some(value),
+            "protocol" => {
+                self.protocol = match value.as_str() {
+                    "2" | "resp2" => Protocol::Resp2,
+                    "3" | "resp3" => Protocol::Resp3,
+                    _ => return Err(Error::Address("the protocol is 2 or 3")),
+                }
+            }
+            "timeout" => {
+                let seconds = value.parse::<f64>().map_err(|_| Error::Address("the timeout isn't a number"))?;
+                self.timeout = match Duration::try_from_secs_f64(seconds) {
+                    Ok(time) if time.is_zero() => None,
+                    Ok(time) => Some(time),
+                    Err(_) => return Err(Error::Address("the timeout isn't a time")),
+                };
+            }
+            _ => return Err(Error::Address("a setting that isn't known")),
+        }
+        Ok(())
+    }
+}
+
+fn number(text: &str) -> Result<u32> {
+    text.parse::<u32>().map_err(|_| Error::Address("the database isn't a number"))
 }
 
 /// Undoes a URL's `%40`.
@@ -96,10 +182,7 @@ fn unescape(text: &str) -> Result<String> {
         }
         i += 3;
     }
-    match String::from_utf8(out) {
-        Ok(text) => Ok(text),
-        Err(_) => Err(Error::Address("a login that isn't UTF-8")),
-    }
+    String::from_utf8(out).map_err(|_| Error::Address("text that isn't UTF-8"))
 }
 
 fn hex(byte: u8) -> Option<u8> {

@@ -1,0 +1,84 @@
+//! The socket below a connection.
+
+#![dialect(Rust)]
+
+use crate::error::{Error, Result};
+use crate::options::{Address, Options};
+use std::io::{self, ErrorKind, Read, Write};
+use std::net::{Shutdown, TcpStream, ToSocketAddrs};
+use std::os::unix::net::UnixStream;
+use std::time::Duration;
+
+pub(crate) enum Stream {
+    Tcp(TcpStream),
+    Unix(UnixStream),
+}
+
+macro_rules! either {
+    ($stream:expr, $inner:ident => $does:expr) => {
+        match $stream {
+            Stream::Tcp($inner) => $does,
+            Stream::Unix($inner) => $does,
+        }
+    };
+}
+
+impl Stream {
+    pub(crate) fn connect(options: &Options) -> Result<Stream> {
+        let stream = match &options.address {
+            Address::Tcp(address) => {
+                let stream = reach(address, options.timeout)?;
+                stream.set_nodelay(true)?;
+                Stream::Tcp(stream)
+            }
+            Address::Unix(path) => Stream::Unix(UnixStream::connect(path.as_str())?),
+        };
+        stream.set_read_timeout(options.timeout)?;
+        either!(&stream, inner => inner.set_write_timeout(options.timeout)?);
+        Ok(stream)
+    }
+
+    pub(crate) fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        either!(self, inner => inner.set_read_timeout(timeout))
+    }
+
+    pub(crate) fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        either!(self, inner => inner.read(buffer))
+    }
+
+    pub(crate) fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
+        either!(self, inner => inner.write_all(bytes))
+    }
+
+    /// Reads what is there already, or None if there is nothing yet.
+    pub(crate) fn read_now(&mut self, buffer: &mut [u8]) -> io::Result<Option<usize>> {
+        either!(&*self, inner => inner.set_nonblocking(true)?);
+        let outcome = self.read(buffer);
+        either!(&*self, inner => inner.set_nonblocking(false)?);
+        match outcome {
+            Ok(count) => Ok(Some(count)),
+            Err(error) if error.kind() == ErrorKind::WouldBlock => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub(crate) fn shut_down(&self) {
+        let _ = either!(self, inner => inner.shutdown(Shutdown::Both));
+    }
+}
+
+/// Tries each of the host's addresses in turn.
+fn reach(address: &str, timeout: Option<Duration>) -> Result<TcpStream> {
+    let timeout = match timeout {
+        Some(timeout) => timeout,
+        None => return Ok(TcpStream::connect(address)?),
+    };
+    let mut last = Error::Address("the host has no address");
+    for address in address.to_socket_addrs()? {
+        match TcpStream::connect_timeout(&address, timeout) {
+            Ok(stream) => return Ok(stream),
+            Err(error) => last = Error::Io(error),
+        }
+    }
+    Err(last)
+}
