@@ -1,0 +1,33 @@
+//! A Redis client. It speaks RESP3, so it needs Redis 6 or later.
+//!
+//! `Client` is one connection, `Pool` shares several between threads, and `Subscriber` receives published messages.
+
+#![dialect(Rust)]
+
+mod client;
+mod command;
+mod commands;
+mod encode;
+mod error;
+mod from_value;
+mod ledger;
+mod options;
+mod parse;
+mod pool;
+mod scan;
+mod subscriber;
+mod value;
+
+pub use client::Client;
+pub use command::{Argument, Command};
+pub use commands::Expiry;
+pub use encode::encode;
+pub use error::{Error, Result};
+pub use from_value::FromValue;
+pub use ledger::Ledger;
+pub use options::Options;
+pub use parse::parse;
+pub use pool::{Pool, Pooled};
+pub use scan::{Scan, Scanner};
+pub use subscriber::{Message, Subscriber};
+pub use value::Value;
