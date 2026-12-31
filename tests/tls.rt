@@ -1,0 +1,203 @@
+//! TLS with servers of its own, which `real.sh tls` starts. They trust one authority, whose files are in a folder.
+//! Arguments: the folder, and the ports of a server, one that wants certificates, one with an expired certificate, one
+//! without TLS, a sentinel and three nodes of a cluster.
+
+#![dialect(Rust)]
+
+use redis::*;
+use redis_tls::TlsOptions;
+use std::collections::BTreeMap;
+use std::thread;
+use std::time::{Duration, Instant};
+
+const SECOND: Duration = Duration::from_secs(1);
+
+fn main() {
+    let words: Vec<String> = std::env::args().skip(1).collect();
+    let folder = words[0].clone();
+    let ports: Vec<u16> = words[1..].iter().map(|word| word.parse().unwrap()).collect();
+    let file = |name: &str| Some(format!("{folder}/{name}"));
+    let trusting = TlsOptions { authorities: file("authority.crt"), ..TlsOptions::default() };
+    let own = TlsOptions { certificate: file("client.crt"), key: file("client.key"), ..trusting.clone() };
+    let to = |tls: &TlsOptions, port: u16| {
+        Options { timeout: Some(SECOND * 3), ..tls.parse(&format!("rediss://127.0.0.1:{port}")).unwrap() }
+    };
+
+    for protocol in [Protocol::Resp3, Protocol::Resp2] {
+        works(&Options { protocol, ..to(&trusting, ports[0]) });
+    }
+    println!("a server passed");
+    shares(&to(&trusting, ports[0]));
+    println!("a pool, messages and a cache passed");
+
+    // Whom to trust.
+    let refuses = |tls: &TlsOptions, url: &str, why: &str| {
+        let options = Options { timeout: Some(SECOND * 3), ..tls.parse(url).unwrap() };
+        match Client::connect(&options) {
+            Err(Error::Tls(text)) if text.contains(why) => {}
+            Err(error) => panic!("{url}: {error} instead of {why}"),
+            Ok(_) => panic!("{url} wasn't refused: {why}"),
+        }
+    };
+    let url = format!("rediss://127.0.0.1:{}", ports[0]);
+    let local = format!("rediss://localhost:{}", ports[0]);
+    // The system doesn't know the authority.
+    refuses(&TlsOptions::default(), &url, "certificate is refused: self-signed certificate in certificate chain");
+    refuses(&TlsOptions { authorities: file("other.crt"), ..TlsOptions::default() }, &url, "certificate is refused");
+    refuses(&TlsOptions { name: Some("example.com".to_string()), ..trusting.clone() }, &url, "hostname mismatch");
+    refuses(&TlsOptions { name: Some("127.0.0.2".to_string()), ..trusting.clone() }, &url, "IP address mismatch");
+    // A part of the name isn't the name.
+    refuses(&TlsOptions { name: Some("host".to_string()), ..trusting.clone() }, &url, "hostname mismatch");
+    refuses(&trusting, &format!("rediss://127.0.0.1:{}", ports[2]), "certificate has expired");
+    // One without TLS waits for the end of what it takes for a command.
+    let plain = Options { timeout: Some(SECOND / 2), ..to(&trusting, ports[3]) };
+    assert!(matches!(Client::connect(&plain), Err(Error::Io(_) | Error::Tls(_))));
+    Client::connect(&trusting.parse(&local).unwrap()).unwrap();
+    for right in [
+        TlsOptions { name: Some("localhost".to_string()), ..trusting.clone() },
+        TlsOptions { folder: file("authorities"), ..TlsOptions::default() },
+        TlsOptions { trusts_anybody: true, ..TlsOptions::default() },
+    ] {
+        Client::connect(&right.parse(&url).unwrap()).unwrap();
+    }
+    // Without TLS a server that has it says nothing useful, but it doesn't hang either.
+    let start = Instant::now();
+    assert!(Client::open(&format!("redis://127.0.0.1:{}", ports[0])).is_err());
+    assert!(start.elapsed() < SECOND * 7);
+    assert!(matches!(Client::open(&url), Err(Error::Address(_))));
+    assert!(trusting.parse("redis://127.0.0.1").is_err());
+    println!("wrong servers were refused");
+
+    // Who to be. A server may only find out after the handshake that the client has no certificate.
+    let mut client = Client::connect(&to(&own, ports[1])).unwrap();
+    client.ping().unwrap();
+    match Client::connect(&to(&trusting, ports[1])) {
+        Err(Error::Tls(_) | Error::Io(_)) => {}
+        Err(error) => panic!("{error}"),
+        Ok(_) => panic!("a client without a certificate got in"),
+    }
+    let locked = TlsOptions { key: file("locked.key"), key_password: Some("open".to_string()), ..own.clone() };
+    Client::connect(&to(&locked, ports[1])).unwrap();
+    for wrong in [
+        TlsOptions { key_password: Some("wrong".to_string()), ..locked.clone() },
+        TlsOptions { key_password: None, ..locked },
+        TlsOptions { key: file("other.key"), ..own.clone() },
+        TlsOptions { key: file("none"), ..own.clone() },
+        TlsOptions { certificate: file("none"), ..own },
+        TlsOptions { authorities: file("none"), ..TlsOptions::default() },
+        TlsOptions { authorities: Some("a\0b".to_string()), ..TlsOptions::default() },
+    ] {
+        assert!(matches!(wrong.load(), Err(Error::Tls(_))));
+    }
+    println!("certificates of clients passed");
+
+    let sentinel = Sentinel::new(vec![to(&trusting, ports[4])]);
+    let mut master = sentinel.master("main", &to(&trusting, 0)).unwrap();
+    master.set("by sentinel", "1").unwrap();
+    println!("a sentinel passed");
+    cluster(&to(&trusting, 0), &ports[5..]);
+    println!("a cluster passed");
+    println!("all TLS checks passed");
+}
+
+fn works(options: &Options) {
+    let mut c = Client::connect(options).unwrap();
+    assert_eq!(c.is_resp3(), options.protocol == Protocol::Resp3);
+    // Longer than a record, than a read, and than the socket's buffers.
+    for size in [0, 1, 16_383, 16_384, 16_385, 100_000, 20_000_000] {
+        let value: Vec<u8> = (0..size).map(|i: usize| (i * 7 + i / 251) as u8).collect();
+        c.set("long", value.clone()).unwrap();
+        assert!(c.get::<Vec<u8>, _>("long").unwrap() == Some(value), "{size} bytes");
+    }
+    let mut many = pipe();
+    for i in 0..5000 {
+        many.set(format!("k{i}"), i).get(format!("k{i}"));
+    }
+    let replies = many.execute(&mut c).unwrap();
+    assert!(replies.iter().skip(1).step_by(2).enumerate().all(|(i, reply)| {
+        *reply == Value::Bytes(i.to_string().into_bytes())
+    }));
+    // A wait that is longer than the usual timeout, and one that isn't.
+    assert_eq!(c.blpop::<String, String, _>(&["none"], 0.05).unwrap(), None);
+    let mut hasty = Client::connect(&Options { timeout: Some(SECOND / 5), ..options.clone() }).unwrap();
+    assert_eq!(hasty.blpop::<String, String, _>(&["none"], 0.5).unwrap(), None);
+    assert!(hasty.is_open());
+    // A failure closes it for good.
+    assert!(matches!(hasty.query::<Value>(&cmd("DEBUG").arg("SLEEP").arg(0.5)), Err(Error::Io(_))));
+    assert!(!hasty.is_open());
+    assert!(matches!(hasty.ping(), Err(Error::Closed)));
+    let mut gone = Client::connect(options).unwrap();
+    let id = gone.client_id().unwrap();
+    c.client_kill(KillOptions { id: Some(id), ..KillOptions::default() }).unwrap();
+    assert!(matches!(gone.ping(), Err(Error::Io(_))));
+    c.flushall(Flush::Now).unwrap();
+}
+
+fn shares(options: &Options) {
+    let pool = Pool::new(options.clone(), 4);
+    thread::scope(|scope| {
+        for name in 0..8 {
+            let pool = &pool;
+            scope.spawn(move || {
+                for i in 0..200 {
+                    let mut client = pool.get(SECOND * 5).unwrap();
+                    let key = format!("{name}:{i}");
+                    client.set(&key, i).unwrap();
+                    assert_eq!(client.get(&key).unwrap(), Some(i));
+                }
+            });
+        }
+    });
+
+    let mut subscriber = Subscriber::connect(options).unwrap();
+    subscriber.subscribe(&["news"]).unwrap();
+    let mut client = Client::connect(options).unwrap();
+    let start = Instant::now();
+    while client.publish("news", "hello").unwrap() == 0 {
+        assert!(start.elapsed() < SECOND * 5);
+        thread::sleep(SECOND / 50);
+    }
+    let message = subscriber.next_within(SECOND * 3).unwrap().unwrap();
+    assert_eq!(message.payload, b"hello");
+    assert!(subscriber.next_within(SECOND / 20).unwrap().is_none());
+    client.publish("news", vec![b'x'; 50_000]).unwrap();
+    assert_eq!(subscriber.next_within(SECOND * 3).unwrap().unwrap().payload.len(), 50_000);
+
+    let mut cached = Cached::connect(options, 10).unwrap();
+    client.set("seen", 1).unwrap();
+    assert_eq!(cached.get("seen").unwrap(), Some(1));
+    client.set("seen", 2).unwrap();
+    let start = Instant::now();
+    while cached.get("seen").unwrap() != Some(2) {
+        assert!(start.elapsed() < SECOND * 5);
+        thread::sleep(SECOND / 50);
+    }
+}
+
+fn cluster(options: &Options, ports: &[u16]) {
+    let at = |port: u16| Options { address: Address::Tcp(format!("127.0.0.1:{port}")), ..options.clone() };
+    let mut nodes: Vec<Client> = ports.iter().map(|port| Client::connect(&at(*port)).unwrap()).collect();
+    for (node, range) in nodes.iter_mut().zip([(0, 5460), (5461, 10922), (10923, 16383)]) {
+        node.cluster_addslotsrange(&[range]).unwrap();
+    }
+    for port in &ports[1..] {
+        nodes[0].cluster_meet("127.0.0.1", *port).unwrap();
+    }
+    let start = Instant::now();
+    while !nodes.iter_mut().all(|node| {
+        let info = node.cluster_info().unwrap();
+        info.get("cluster_state") == Some("ok") && info.get("cluster_known_nodes") == Some("3")
+    }) {
+        assert!(start.elapsed() < SECOND * 20, "the nodes don't meet");
+        thread::sleep(SECOND / 20);
+    }
+    let mut cluster = Cluster::connect(options, vec![format!("127.0.0.1:{}", ports[0])]).unwrap();
+    let values: BTreeMap<String, i64> = (0..100).map(|i| (format!("key {i}"), i)).collect();
+    for (key, value) in &values {
+        cluster.set(key, *value).unwrap();
+    }
+    let keys: Vec<&String> = values.keys().collect();
+    let found: Vec<Option<i64>> = cluster.mget(&keys).unwrap();
+    assert_eq!(found, values.values().map(|value| Some(*value)).collect::<Vec<_>>());
+    assert!(nodes.iter_mut().all(|node| node.dbsize().unwrap() > 0));
+}
