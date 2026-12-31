@@ -162,6 +162,8 @@ impl Command {
                 "CACHING" | "NO-EVICT" | "NO-TOUCH" | "SETNAME" | "SETINFO" | "TRACKING" => Effect::Remembered,
                 _ => Effect::Nothing,
             },
+            // The sets of fields are the connection's own.
+            "HIMPORT" if self.word(1) != "SET" => Effect::Remembered,
             "SELECT" | "AUTH" | "MULTI" | "EXEC" | "DISCARD" | "READONLY" | "READWRITE" | "ASKING" => {
                 Effect::Remembered
             }
@@ -177,9 +179,12 @@ impl Command {
         let (word, unit) = match self.word(0).as_str() {
             "BLPOP" | "BRPOP" | "BRPOPLPUSH" | "BLMOVE" | "BZPOPMIN" | "BZPOPMAX" => (self.arguments.last(), 1.0),
             "BLMPOP" | "BZMPOP" => (self.arguments.get(1), 1.0),
+            "BLMOVEM" => (self.arguments.get(5), 1.0),
+            "BZMOVE" => (self.arguments.get(4), 1.0),
             "WAIT" => (self.arguments.get(2), 0.001),
             "WAITAOF" => (self.arguments.get(3), 0.001),
             "XREAD" => (self.after(1, "BLOCK", "STREAMS"), 0.001),
+            "TS.READ" => (self.after(3, "BLOCK", "MAX_COUNT"), 0.001),
             // Behind the names of the group and the consumer, which can be any words.
             "XREADGROUP" => (self.after(4, "BLOCK", "STREAMS"), 0.001),
             _ => return Wait::None,

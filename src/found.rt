@@ -41,6 +41,24 @@ impl FromValue for Entry {
     }
 }
 
+/// An entry that `xreadgroup_claim` gives.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Redelivered {
+    pub id: String,
+    pub fields: Option<Vec<(Vec<u8>, Vec<u8>)>>,
+    /// Milliseconds since the last delivery, or 0 for an entry that nobody had yet.
+    pub idle: u64,
+    /// How often it was delivered before.
+    pub deliveries: u64,
+}
+
+impl FromValue for Redelivered {
+    fn from_value(value: Value) -> Result<Redelivered> {
+        let (id, fields, idle, deliveries) = FromValue::from_value(value)?;
+        Ok(Redelivered { id, fields, idle, deliveries })
+    }
+}
+
 /// What `xautoclaim` took over.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Claimed {
@@ -116,6 +134,61 @@ impl FromValue for Found {
     fn from_value(value: Value) -> Result<Found> {
         let (member, distance, hash, position) = FromValue::from_value(value)?;
         Ok(Found { member, distance, hash, position })
+    }
+}
+
+/// An element that `vsim_withattribs` found.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Similar {
+    pub element: Vec<u8>,
+    pub score: f64,
+    /// JSON.
+    pub attributes: Option<String>,
+}
+
+impl FromValue for Similar {
+    fn from_value(value: Value) -> Result<Similar> {
+        let (element, (score, attributes)) = FromValue::from_value(value)?;
+        Ok(Similar { element, score, attributes })
+    }
+
+    /// RESP3 has pairs of an element and the rest, and RESP2 has all in one row.
+    fn from_items(items: Vec<Value>) -> Result<Vec<Similar>> {
+        if items.iter().all(|item| matches!(item, Value::Array(_))) {
+            return items.into_iter().map(Similar::from_value).collect();
+        }
+        let rows = <(Vec<u8>, f64, Option<String>)>::from_items(items)?;
+        Ok(rows.into_iter().map(|(element, score, attributes)| Similar { element, score, attributes }).collect())
+    }
+}
+
+/// A vector as a vector set stores it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RawVector {
+    /// `fp32`, `bin` or `int8`.
+    pub quantization: String,
+    pub bytes: Vec<u8>,
+    /// The vector's length before it was made 1.
+    pub norm: f64,
+    /// What the largest `int8` stands for.
+    pub range: Option<f64>,
+}
+
+impl FromValue for RawVector {
+    fn from_value(value: Value) -> Result<RawVector> {
+        let mut items = Vec::<Value>::from_value(value)?.into_iter();
+        match (items.next(), items.next(), items.next()) {
+            (Some(quantization), Some(bytes), Some(norm)) => Ok(RawVector {
+                quantization: String::from_value(quantization)?,
+                bytes: Vec::from_value(bytes)?,
+                norm: f64::from_value(norm)?,
+                range: match items.next() {
+                    Some(range) => Some(f64::from_value(range)?),
+                    None => None,
+                },
+            }),
+            _ => Err(Error::Type("a vector")),
+        }
     }
 }
 
@@ -199,11 +272,18 @@ pub struct Slow {
     pub words: Vec<Vec<u8>>,
     pub client_address: String,
     pub client_name: String,
+    /// What later versions of Redis add.
+    pub more: Vec<Value>,
 }
 
 impl FromValue for Slow {
     fn from_value(value: Value) -> Result<Slow> {
-        let (id, time, microseconds, words, client_address, client_name) = FromValue::from_value(value)?;
-        Ok(Slow { id, time, microseconds, words, client_address, client_name })
+        let mut items = Vec::<Value>::from_value(value)?;
+        if items.len() < 6 {
+            return Err(Error::Type("a slow command"));
+        }
+        let more = items.split_off(6);
+        let (id, time, microseconds, words, client_address, client_name) = FromValue::from_value(Value::Array(items))?;
+        Ok(Slow { id, time, microseconds, words, client_address, client_name, more })
     }
 }

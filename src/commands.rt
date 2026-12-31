@@ -6,7 +6,9 @@ use crate::choices::*;
 use crate::command::{Argument, Command, cmd};
 use crate::connection::Connection;
 use crate::error::Result;
-use crate::found::{Claimed, ClientInfo, Clients, Entry, Found, Info, Pending, PendingEntry, Slow, Ttl};
+use crate::found::{
+    Claimed, ClientInfo, Clients, Entry, Found, Info, Pending, PendingEntry, RawVector, Redelivered, Similar, Slow, Ttl,
+};
 use crate::from_value::FromValue;
 use crate::pipeline::Pipeline;
 use crate::value::Value;
@@ -15,13 +17,13 @@ use std::collections::BTreeMap;
 /// Declares each command once, for connections, which read its reply, and for pipelines, which add it. The names in
 /// brackets are types that the caller picks for the reply.
 macro_rules! commands {
-    ($(
+    ($(#[$about:meta])* trait $trait:ident; $(
         $(#[$note:meta])*
         fn $name:ident $([$($out:ident)*])? <$($kind:ident),*>($($argument:ident: $type:ty),*) -> $reply:ty =
             $command:expr;
     )*) => {
-        /// The commands of everything that is connected to Redis.
-        pub trait Commands: Connection {
+        $(#[$about])*
+        pub trait $trait: Connection {
             $($(#[$note])*
             fn $name<$($($out: FromValue,)*)? $($kind: Argument),*>(
                 &mut self,
@@ -30,6 +32,8 @@ macro_rules! commands {
                 <$reply>::from_value(self.command(&$command)?)
             })*
         }
+
+        impl<C: Connection> $trait for C {}
 
         impl Pipeline {
             $($(#[$note])*
@@ -40,9 +44,12 @@ macro_rules! commands {
     };
 }
 
-impl<C: Connection> Commands for C {}
+pub(crate) use commands;
 
 commands! {
+    /// The commands of everything that is connected to Redis.
+    trait Commands;
+
     // ---- Strings
 
     fn append<K, V>(key: K, value: V) -> i64 = cmd("APPEND").arg(key).arg(value);
@@ -59,8 +66,15 @@ commands! {
     fn bitpos<K>(key: K, bit: bool) -> i64 = cmd("BITPOS").arg(key).arg(bit as u8);
     fn bitpos_range<K>(key: K, bit: bool, start: i64, end: i64, unit: Unit) -> i64 =
         in_unit(cmd("BITPOS").arg(key).arg(bit as u8).arg(start).arg(end), unit);
+    /// The places of the bits that are set, or with `zeros`, of the ones that aren't.
+    fn bitrangeintarray<K>(key: K, start: i64, end: i64, unit: Unit, zeros: bool, limit: Option<u64>) -> Vec<i64> =
+        cmd("BITRANGEINTARRAY").arg(key).arg(start).arg(end).with(unit).option("LIMIT", limit).flag("ZEROS", zeros);
     fn decr<K>(key: K) -> i64 = cmd("DECR").arg(key);
     fn decrby<K>(key: K, by: i64) -> i64 = cmd("DECRBY").arg(key).arg(by);
+    /// Whether the key was there and as `compare` asks, and so was deleted.
+    fn delex<K>(key: K, compare: Compare) -> bool = cmd("DELEX").arg(key).with(compare);
+    /// A hash of the value, as 16 hexadecimal digits.
+    fn digest<K>(key: K) -> Option<String> = cmd("DIGEST").arg(key);
     fn get[T]<K>(key: K) -> Option<T> = cmd("GET").arg(key);
     fn getbit<K>(key: K, offset: u64) -> bool = cmd("GETBIT").arg(key).arg(offset);
     fn getdel[T]<K>(key: K) -> Option<T> = cmd("GETDEL").arg(key);
@@ -70,6 +84,11 @@ commands! {
     fn incr<K>(key: K) -> i64 = cmd("INCR").arg(key);
     fn incrby<K>(key: K, by: i64) -> i64 = cmd("INCRBY").arg(key).arg(by);
     fn incrbyfloat<K>(key: K, by: f64) -> f64 = cmd("INCRBYFLOAT").arg(key).arg(by);
+    /// The new number, and how much was added.
+    fn increx<K>(key: K, by: i64, options: IncrexOptions<i64>) -> (i64, i64) =
+        cmd("INCREX").arg(key).arg("BYINT").arg(by).with(options);
+    fn increx_byfloat<K>(key: K, by: f64, options: IncrexOptions<f64>) -> (f64, f64) =
+        cmd("INCREX").arg(key).arg("BYFLOAT").arg(by).with(options);
     /// The longest text that both have, perhaps with other bytes between its parts.
     fn lcs[T]<A, B>(first: A, second: B) -> T = cmd("LCS").arg(first).arg(second);
     fn lcs_len<A, B>(first: A, second: B) -> i64 = cmd("LCS").arg(first).arg(second).arg("LEN");
@@ -78,6 +97,9 @@ commands! {
     /// The values in the order of their keys.
     fn mget[T]<K>(keys: &[K]) -> Vec<Option<T>> = cmd("MGET").args(keys);
     fn mset<K, V>(pairs: &[(K, V)]) -> () = cmd("MSET").pairs(pairs);
+    /// Whether the keys were set. They get the same expiry.
+    fn msetex<K, V>(pairs: &[(K, V)], options: SetOptions) -> bool =
+        cmd("MSETEX").arg(pairs.len()).pairs(pairs).with(options);
     /// Sets all of them, or none if one exists.
     fn msetnx<K, V>(pairs: &[(K, V)]) -> bool = cmd("MSETNX").pairs(pairs);
     fn psetex<K, V>(key: K, milliseconds: u64, value: V) -> () = cmd("PSETEX").arg(key).arg(milliseconds).arg(value);
@@ -87,6 +109,12 @@ commands! {
     /// Sets the key and gives its old value.
     fn set_and_get[T]<K, V>(key: K, value: V, options: SetOptions) -> Option<T> =
         cmd("SET").arg(key).arg(value).with(options).arg("GET");
+    /// Whether the key was as `compare` asks, and so was set.
+    fn set_if<K, V>(key: K, value: V, compare: Compare, expiry: Expiry) -> bool =
+        set_expiry(cmd("SET").arg(key).arg(value).with(compare), expiry);
+    /// The value from before, whether the key was set or not.
+    fn set_if_and_get[T]<K, V>(key: K, value: V, compare: Compare, expiry: Expiry) -> Option<T> =
+        set_expiry(cmd("SET").arg(key).arg(value).with(compare).arg("GET"), expiry);
     /// The old bit.
     fn setbit<K>(key: K, offset: u64, bit: bool) -> bool = cmd("SETBIT").arg(key).arg(offset).arg(bit as u8);
     fn setex<K, V>(key: K, seconds: u64, value: V) -> () = cmd("SETEX").arg(key).arg(seconds).arg(value);
@@ -98,6 +126,13 @@ commands! {
 
     // ---- Keys
 
+    /// `BLESS`: keeps the key when the server runs out of memory. It gives how many protections are new.
+    fn bless_set<K>(key: K) -> i64 = cmd("BLESS").arg("SET").arg(key).arg("NO-EVICT");
+    fn bless_clear<K>(key: K) -> i64 = cmd("BLESS").arg("CLEAR").arg(key).arg("NO-EVICT");
+    fn bless_get<K>(key: K) -> Vec<String> = cmd("BLESS").arg("GET").arg(key);
+    /// The next cursor, which is 0 at the end, and some of the protected keys.
+    fn bless_scan[T]<>(cursor: u64, count: Option<u64>) -> (u64, Vec<T>) =
+        cmd("BLESS").arg("SCAN").arg(cursor).arg("NO-EVICT").option("COUNT", count);
     fn copy<A, B>(source: A, destination: B, database: Option<u32>, replaces: bool) -> bool =
         cmd("COPY").arg(source).arg(destination).option("DB", database).flag("REPLACE", replaces);
     /// How many of the keys there were.
@@ -157,14 +192,39 @@ commands! {
     /// Waits until so many replicas have this connection's writes, and gives how many do. 0 milliseconds waits for
     /// ever.
     fn wait<>(replicas: u64, milliseconds: u64) -> i64 = cmd("WAIT").arg(replicas).arg(milliseconds);
+    /// Like `wait`, but until the writes are on disk: here if `local` is 1, and on so many replicas. It gives how many
+    /// of each have them.
+    fn waitaof<>(local: u64, replicas: u64, milliseconds: u64) -> (i64, i64) =
+        cmd("WAITAOF").arg(local).arg(replicas).arg(milliseconds);
 
     // ---- Hashes
 
     fn hdel<K, F>(key: K, fields: &[F]) -> i64 = cmd("HDEL").arg(key).args(fields);
+    /// One number for each field: 1 if its expiry was set, 0 if `replace` kept it, 2 if the time was past and the field
+    /// is gone, and -2 if there is no such field.
+    fn hexpire<K, F>(key: K, seconds: i64, replace: Replace, fields: &[F]) -> Vec<i64> =
+        cmd("HEXPIRE").arg(key).arg(seconds).with(replace).arg("FIELDS").counted(fields);
+    fn hexpireat<K, F>(key: K, seconds: i64, replace: Replace, fields: &[F]) -> Vec<i64> =
+        cmd("HEXPIREAT").arg(key).arg(seconds).with(replace).arg("FIELDS").counted(fields);
+    /// The time since 1970 in seconds. `Ttl::NoKey` is for a field that isn't there.
+    fn hexpiretime<K, F>(key: K, fields: &[F]) -> Vec<Ttl> = cmd("HEXPIRETIME").arg(key).arg("FIELDS").counted(fields);
     fn hexists<K, F>(key: K, field: F) -> bool = cmd("HEXISTS").arg(key).arg(field);
     fn hget[T]<K, F>(key: K, field: F) -> Option<T> = cmd("HGET").arg(key).arg(field);
     /// As a map or a list of pairs.
     fn hgetall[T]<K>(key: K) -> T = cmd("HGETALL").arg(key);
+    /// Gives the fields' values and deletes them.
+    fn hgetdel[T]<K, F>(key: K, fields: &[F]) -> Vec<Option<T>> = cmd("HGETDEL").arg(key).arg("FIELDS").counted(fields);
+    /// Gives the fields' values and sets their expiry.
+    fn hgetex[T]<K, F>(key: K, expiry: Expiry, fields: &[F]) -> Vec<Option<T>> =
+        getex_expiry(cmd("HGETEX").arg(key), expiry).arg("FIELDS").counted(fields);
+    /// Names a set of fields for `himport_set`. Only this connection knows it.
+    fn himport_prepare<N, F>(name: N, fields: &[F]) -> () = cmd("HIMPORT").arg("PREPARE").arg(name).args(fields);
+    /// Makes a hash of a prepared set of fields and their values.
+    fn himport_set<K, N, V>(key: K, name: N, values: &[V]) -> () =
+        cmd("HIMPORT").arg("SET").arg(key).arg(name).args(values);
+    fn himport_discard<N>(name: N) -> bool = cmd("HIMPORT").arg("DISCARD").arg(name);
+    /// How many sets of fields were forgotten.
+    fn himport_discardall<>() -> i64 = cmd("HIMPORT").arg("DISCARDALL");
     fn hincrby<K, F>(key: K, field: F, by: i64) -> i64 = cmd("HINCRBY").arg(key).arg(field).arg(by);
     fn hincrbyfloat<K, F>(key: K, field: F, by: f64) -> f64 = cmd("HINCRBYFLOAT").arg(key).arg(field).arg(by);
     fn hkeys[T]<K>(key: K) -> Vec<T> = cmd("HKEYS").arg(key);
@@ -172,6 +232,15 @@ commands! {
     fn hmget[T]<K, F>(key: K, fields: &[F]) -> Vec<Option<T>> = cmd("HMGET").arg(key).args(fields);
     /// The older `hset`.
     fn hmset<K, F, V>(key: K, pairs: &[(F, V)]) -> () = cmd("HMSET").arg(key).pairs(pairs);
+    /// One number for each field: 1 if it had an expiry to remove, -1 if not, and -2 if there is no such field.
+    fn hpersist<K, F>(key: K, fields: &[F]) -> Vec<i64> = cmd("HPERSIST").arg(key).arg("FIELDS").counted(fields);
+    fn hpexpire<K, F>(key: K, milliseconds: i64, replace: Replace, fields: &[F]) -> Vec<i64> =
+        cmd("HPEXPIRE").arg(key).arg(milliseconds).with(replace).arg("FIELDS").counted(fields);
+    fn hpexpireat<K, F>(key: K, milliseconds: i64, replace: Replace, fields: &[F]) -> Vec<i64> =
+        cmd("HPEXPIREAT").arg(key).arg(milliseconds).with(replace).arg("FIELDS").counted(fields);
+    fn hpexpiretime<K, F>(key: K, fields: &[F]) -> Vec<Ttl> =
+        cmd("HPEXPIRETIME").arg(key).arg("FIELDS").counted(fields);
+    fn hpttl<K, F>(key: K, fields: &[F]) -> Vec<Ttl> = cmd("HPTTL").arg(key).arg("FIELDS").counted(fields);
     fn hrandfield[T]<K>(key: K) -> Option<T> = cmd("HRANDFIELD").arg(key);
     /// A negative count may give a field more than once.
     fn hrandfield_count[T]<K>(key: K, count: i64) -> Vec<T> = cmd("HRANDFIELD").arg(key).arg(count);
@@ -179,10 +248,18 @@ commands! {
         cmd("HRANDFIELD").arg(key).arg(count).arg("WITHVALUES");
     fn hscan[T U]<K>(key: K, cursor: u64, options: ScanOptions) -> (u64, Vec<(T, U)>) =
         cmd("HSCAN").arg(key).arg(cursor).with(options);
+    /// Like `hscan`, but without the values.
+    fn hscan_novalues[T]<K>(key: K, cursor: u64, options: ScanOptions) -> (u64, Vec<T>) =
+        cmd("HSCAN").arg(key).arg(cursor).with(options).arg("NOVALUES");
+    /// Whether the fields were set. They get the same expiry.
+    fn hsetex<K, F, V>(key: K, when: WhenAll, expiry: Expiry, pairs: &[(F, V)]) -> bool =
+        set_expiry(when.add(cmd("HSETEX").arg(key), "FNX", "FXX"), expiry).arg("FIELDS").arg(pairs.len()).pairs(pairs);
     /// How many of the fields are new.
     fn hset<K, F, V>(key: K, pairs: &[(F, V)]) -> i64 = cmd("HSET").arg(key).pairs(pairs);
     fn hsetnx<K, F, V>(key: K, field: F, value: V) -> bool = cmd("HSETNX").arg(key).arg(field).arg(value);
     fn hstrlen<K, F>(key: K, field: F) -> i64 = cmd("HSTRLEN").arg(key).arg(field);
+    /// The seconds that are left.
+    fn httl<K, F>(key: K, fields: &[F]) -> Vec<Ttl> = cmd("HTTL").arg(key).arg("FIELDS").counted(fields);
     fn hvals[T]<K>(key: K) -> Vec<T> = cmd("HVALS").arg(key);
 
     // ---- Lists
@@ -190,6 +267,11 @@ commands! {
     /// The timeouts of the commands that start with `b` are in seconds, and 0 waits for ever.
     fn blmove[T]<A, B>(source: A, destination: B, from: Side, to: Side, timeout: f64) -> Option<T> =
         cmd("BLMOVE").arg(source).arg(destination).with(from).with(to).arg(timeout);
+    /// None if the time ran out first.
+    fn blmovem[T]<A, B>(
+        source: A, destination: B, from: Side, to: Side, timeout: f64, amount: Amount, moving: Moving
+    ) -> Option<Vec<T>> =
+        cmd("BLMOVEM").arg(source).arg(destination).with(from).with(to).arg(timeout).with(amount).with(moving);
     fn blmpop[N T]<K>(timeout: f64, keys: &[K], side: Side, count: u64) -> Option<(N, Vec<T>)> =
         cmd("BLMPOP").arg(timeout).counted(keys).with(side).arg("COUNT").arg(count);
     /// The key and the item.
@@ -204,6 +286,11 @@ commands! {
     fn llen<K>(key: K) -> i64 = cmd("LLEN").arg(key);
     fn lmove[T]<A, B>(source: A, destination: B, from: Side, to: Side) -> Option<T> =
         cmd("LMOVE").arg(source).arg(destination).with(from).with(to);
+    /// None if there is no list, or if it has too few items for `Amount::Exactly`.
+    fn lmovem[T]<A, B>(
+        source: A, destination: B, from: Side, to: Side, amount: Amount, moving: Moving
+    ) -> Option<Vec<T>> =
+        cmd("LMOVEM").arg(source).arg(destination).with(from).with(to).with(amount).with(moving);
     fn lmpop[N T]<K>(keys: &[K], side: Side, count: u64) -> Option<(N, Vec<T>)> =
         cmd("LMPOP").counted(keys).with(side).arg("COUNT").arg(count);
     fn lpop[T]<K>(key: K) -> Option<T> = cmd("LPOP").arg(key);
@@ -234,9 +321,22 @@ commands! {
 
     /// How many of the members are new.
     fn sadd<K, V>(key: K, members: &[V]) -> i64 = cmd("SADD").arg(key).args(members);
+    /// Whether anything changed: a member that is new, or the expiry of one. The members get the same expiry.
+    fn saddex<K, V>(key: K, when: WhenAll, expiry: Expiry, members: &[V]) -> bool =
+        set_expiry(when.add(cmd("SADDEX").arg(key), "MNX", "MXX"), expiry).arg("MEMBERS").counted(members);
     fn scard<K>(key: K) -> i64 = cmd("SCARD").arg(key);
     fn sdiff[T]<K>(keys: &[K]) -> Vec<T> = cmd("SDIFF").args(keys);
+    /// Counts no further than `limit`, unless that is 0.
+    fn sdiffcard<K>(keys: &[K], limit: u64) -> i64 = cmd("SDIFFCARD").counted(keys).arg("LIMIT").arg(limit);
     fn sdiffstore<D, K>(destination: D, keys: &[K]) -> i64 = cmd("SDIFFSTORE").arg(destination).args(keys);
+    /// One number for each member, as `hexpire` has for fields.
+    fn sexpire<K, V>(key: K, seconds: i64, replace: Replace, members: &[V]) -> Vec<i64> =
+        cmd("SEXPIRE").arg(key).arg(seconds).with(replace).arg("MEMBERS").counted(members);
+    fn sexpireat<K, V>(key: K, seconds: i64, replace: Replace, members: &[V]) -> Vec<i64> =
+        cmd("SEXPIREAT").arg(key).arg(seconds).with(replace).arg("MEMBERS").counted(members);
+    /// The time since 1970 in seconds. `Ttl::NoKey` is for a member that isn't there.
+    fn sexpiretime<K, V>(key: K, members: &[V]) -> Vec<Ttl> =
+        cmd("SEXPIRETIME").arg(key).arg("MEMBERS").counted(members);
     fn sinter[T]<K>(keys: &[K]) -> Vec<T> = cmd("SINTER").args(keys);
     /// Counts no further than `limit`, unless that is 0.
     fn sintercard<K>(keys: &[K], limit: u64) -> i64 = cmd("SINTERCARD").counted(keys).arg("LIMIT").arg(limit);
@@ -246,6 +346,15 @@ commands! {
     fn smismember<K, V>(key: K, members: &[V]) -> Vec<bool> = cmd("SMISMEMBER").arg(key).args(members);
     fn smove<A, B, V>(source: A, destination: B, member: V) -> bool =
         cmd("SMOVE").arg(source).arg(destination).arg(member);
+    /// One number for each member, as `hpersist` has for fields.
+    fn spersist<K, V>(key: K, members: &[V]) -> Vec<i64> = cmd("SPERSIST").arg(key).arg("MEMBERS").counted(members);
+    fn spexpire<K, V>(key: K, milliseconds: i64, replace: Replace, members: &[V]) -> Vec<i64> =
+        cmd("SPEXPIRE").arg(key).arg(milliseconds).with(replace).arg("MEMBERS").counted(members);
+    fn spexpireat<K, V>(key: K, milliseconds: i64, replace: Replace, members: &[V]) -> Vec<i64> =
+        cmd("SPEXPIREAT").arg(key).arg(milliseconds).with(replace).arg("MEMBERS").counted(members);
+    fn spexpiretime<K, V>(key: K, members: &[V]) -> Vec<Ttl> =
+        cmd("SPEXPIRETIME").arg(key).arg("MEMBERS").counted(members);
+    fn spttl<K, V>(key: K, members: &[V]) -> Vec<Ttl> = cmd("SPTTL").arg(key).arg("MEMBERS").counted(members);
     fn spop[T]<K>(key: K) -> Option<T> = cmd("SPOP").arg(key);
     fn spop_count[T]<K>(key: K, count: u64) -> Vec<T> = cmd("SPOP").arg(key).arg(count);
     fn srandmember[T]<K>(key: K) -> Option<T> = cmd("SRANDMEMBER").arg(key);
@@ -254,11 +363,19 @@ commands! {
     fn srem<K, V>(key: K, members: &[V]) -> i64 = cmd("SREM").arg(key).args(members);
     fn sscan[T]<K>(key: K, cursor: u64, options: ScanOptions) -> (u64, Vec<T>) =
         cmd("SSCAN").arg(key).arg(cursor).with(options);
+    /// The seconds that are left.
+    fn sttl<K, V>(key: K, members: &[V]) -> Vec<Ttl> = cmd("STTL").arg(key).arg("MEMBERS").counted(members);
     fn sunion[T]<K>(keys: &[K]) -> Vec<T> = cmd("SUNION").args(keys);
+    /// Counts no further than `limit`, unless that is 0. It may count roughly, which is faster.
+    fn sunioncard<K>(keys: &[K], limit: u64, is_rough: bool) -> i64 =
+        cmd("SUNIONCARD").counted(keys).flag("APPROX", is_rough).arg("LIMIT").arg(limit);
     fn sunionstore<D, K>(destination: D, keys: &[K]) -> i64 = cmd("SUNIONSTORE").arg(destination).args(keys);
 
     // ---- Sorted sets. Ends of scores may be numbers or words such as `(1` and `-inf`.
 
+    /// None if the time ran out first.
+    fn bzmove[T]<A, B>(source: A, destination: B, end: End, timeout: f64, count: u64) -> Option<Vec<(T, f64)>> =
+        cmd("BZMOVE").arg(source).arg(destination).with(end).arg(timeout).arg("COUNT").arg(count);
     fn bzmpop[N T]<K>(timeout: f64, keys: &[K], end: End, count: u64) -> Option<(N, Vec<(T, f64)>)> =
         cmd("BZMPOP").arg(timeout).counted(keys).with(end).arg("COUNT").arg(count);
     /// The key, the member and its score.
@@ -285,6 +402,12 @@ commands! {
         cmd("ZINTERSTORE").arg(destination).counted(keys).with(options);
     /// Its ends are words such as `[a`, `(b`, `-` and `+`.
     fn zlexcount<K, A, B>(key: K, first: A, last: B) -> i64 = cmd("ZLEXCOUNT").arg(key).arg(first).arg(last);
+    /// Moves members with their scores. None if there is no such set.
+    fn zmove[T]<A, B>(source: A, destination: B, taken: Taken, count: Option<u64>) -> Option<Vec<(T, f64)>> =
+        cmd("ZMOVE").arg(source).arg(destination).with(taken).option("COUNT", count);
+    /// `when` looks at the destination.
+    fn zmovemember[T]<A, B, V>(source: A, destination: B, when: When, members: &[V]) -> Vec<(T, f64)> =
+        cmd("ZMOVEMEMBER").arg(source).arg(destination).with(when).arg("MEMBERS").counted(members);
     fn zmpop[N T]<K>(keys: &[K], end: End, count: u64) -> Option<(N, Vec<(T, f64)>)> =
         cmd("ZMPOP").counted(keys).with(end).arg("COUNT").arg(count);
     fn zmscore<K, V>(key: K, members: &[V]) -> Vec<Option<f64>> = cmd("ZMSCORE").arg(key).args(members);
@@ -311,6 +434,8 @@ commands! {
     fn zrangestore<D, K, A, B>(destination: D, key: K, first: A, last: B, options: RangeOptions) -> i64 =
         cmd("ZRANGESTORE").arg(destination).arg(key).arg(first).arg(last).with(options);
     fn zrank<K, V>(key: K, member: V) -> Option<i64> = cmd("ZRANK").arg(key).arg(member);
+    fn zrank_withscore<K, V>(key: K, member: V) -> Option<(i64, f64)> =
+        cmd("ZRANK").arg(key).arg(member).arg("WITHSCORE");
     fn zrem<K, V>(key: K, members: &[V]) -> i64 = cmd("ZREM").arg(key).args(members);
     fn zremrangebylex<K, A, B>(key: K, first: A, last: B) -> i64 =
         cmd("ZREMRANGEBYLEX").arg(key).arg(first).arg(last);
@@ -330,6 +455,8 @@ commands! {
     ) -> Vec<(T, f64)> =
         limited(cmd("ZREVRANGEBYSCORE").arg(key).arg(highest).arg(lowest).arg("WITHSCORES"), limit);
     fn zrevrank<K, V>(key: K, member: V) -> Option<i64> = cmd("ZREVRANK").arg(key).arg(member);
+    fn zrevrank_withscore<K, V>(key: K, member: V) -> Option<(i64, f64)> =
+        cmd("ZREVRANK").arg(key).arg(member).arg("WITHSCORE");
     fn zscan[T]<K>(key: K, cursor: u64, options: ScanOptions) -> (u64, Vec<(T, f64)>) =
         cmd("ZSCAN").arg(key).arg(cursor).with(options);
     fn zscore<K, V>(key: K, member: V) -> Option<f64> = cmd("ZSCORE").arg(key).arg(member);
@@ -367,6 +494,87 @@ commands! {
     fn geosearchstore<D, K>(destination: D, key: K, search: GeoSearch, stores_distances: bool) -> i64 =
         cmd("GEOSEARCHSTORE").arg(destination).arg(key).with(search).flag("STOREDIST", stores_distances);
 
+    // ---- Vector sets, from Redis 8 on
+
+    /// Whether the element is new.
+    fn vadd<K, E>(key: K, vector: &[f32], element: E, options: VaddOptions) -> bool =
+        cmd("VADD").arg(key).arg("FP32").arg(blob(vector)).arg(element).with(options);
+    /// Makes the vector shorter, to so many dimensions.
+    fn vadd_reduce<K, E>(key: K, dimensions: u64, vector: &[f32], element: E, options: VaddOptions) -> bool =
+        cmd("VADD").arg(key).arg("REDUCE").arg(dimensions).arg("FP32").arg(blob(vector)).arg(element).with(options);
+    fn vcard<K>(key: K) -> i64 = cmd("VCARD").arg(key);
+    fn vdim<K>(key: K) -> i64 = cmd("VDIM").arg(key);
+    /// The element's vector, about as it was given.
+    fn vemb<K, E>(key: K, element: E) -> Option<Vec<f64>> = cmd("VEMB").arg(key).arg(element);
+    fn vemb_raw<K, E>(key: K, element: E) -> Option<RawVector> = cmd("VEMB").arg(key).arg(element).arg("RAW");
+    fn vgetattr<K, E>(key: K, element: E) -> Option<String> = cmd("VGETATTR").arg(key).arg(element);
+    fn vinfo<K>(key: K) -> Option<BTreeMap<String, Value>> = cmd("VINFO").arg(key);
+    fn vismember<K, E>(key: K, element: E) -> bool = cmd("VISMEMBER").arg(key).arg(element);
+    /// The element's neighbors, a list for each layer.
+    fn vlinks[T]<K, E>(key: K, element: E) -> Option<Vec<Vec<T>>> = cmd("VLINKS").arg(key).arg(element);
+    fn vlinks_withscores[T]<K, E>(key: K, element: E) -> Option<Vec<Vec<(T, f64)>>> =
+        cmd("VLINKS").arg(key).arg(element).arg("WITHSCORES");
+    fn vrandmember[T]<K>(key: K) -> Option<T> = cmd("VRANDMEMBER").arg(key);
+    /// A negative count may give an element more than once.
+    fn vrandmember_count[T]<K>(key: K, count: i64) -> Vec<T> = cmd("VRANDMEMBER").arg(key).arg(count);
+    /// Elements in the order of their bytes. The ends are words such as `[a`, `(b`, `-` and `+`.
+    fn vrange[T]<K, A, B>(key: K, first: A, last: B, count: Option<u64>) -> Vec<T> =
+        numbered(cmd("VRANGE").arg(key).arg(first).arg(last), count);
+    fn vrem<K, E>(key: K, element: E) -> bool = cmd("VREM").arg(key).arg(element);
+    /// Takes JSON, or an empty text to remove the attributes.
+    fn vsetattr<K, E>(key: K, element: E, attributes: &str) -> bool =
+        cmd("VSETATTR").arg(key).arg(element).arg(attributes);
+    /// The most similar elements first.
+    fn vsim[T]<K>(key: K, like: Like, options: VsimOptions) -> Vec<T> = cmd("VSIM").arg(key).with(like).with(options);
+    /// A score is 1 for the same direction and 0 for the opposite one.
+    fn vsim_withscores[T]<K>(key: K, like: Like, options: VsimOptions) -> Vec<(T, f64)> =
+        cmd("VSIM").arg(key).with(like).arg("WITHSCORES").with(options);
+    fn vsim_withattribs<K>(key: K, like: Like, options: VsimOptions) -> Vec<Similar> =
+        cmd("VSIM").arg(key).with(like).arg("WITHSCORES").arg("WITHATTRIBS").with(options);
+
+    // ---- Arrays, from Redis 8.8 on. Their places are numbers from 0 to 2^64 - 2, and needn't all be used.
+
+    /// How many items there are.
+    fn arcount<K>(key: K) -> u64 = cmd("ARCOUNT").arg(key);
+    fn ardel<K>(key: K, places: &[u64]) -> i64 = cmd("ARDEL").arg(key).args(places);
+    fn ardelrange<K>(key: K, ranges: &[(u64, u64)]) -> i64 = cmd("ARDELRANGE").arg(key).pairs(ranges);
+    fn arget[T]<K>(key: K, place: u64) -> Option<T> = cmd("ARGET").arg(key).arg(place);
+    fn argetrange[T]<K>(key: K, start: u64, end: u64) -> Vec<Option<T>> =
+        cmd("ARGETRANGE").arg(key).arg(start).arg(end);
+    /// The places of the items that pass the tests. The ends are places, or `-` and `+`.
+    fn argrep<K, A, B>(key: K, start: A, end: B, tests: &[ArrayTest], options: ArgrepOptions) -> Vec<u64> =
+        array_tests(cmd("ARGREP").arg(key).arg(start).arg(end), tests, options);
+    fn argrep_withvalues[T]<K, A, B>(
+        key: K, start: A, end: B, tests: &[ArrayTest], options: ArgrepOptions
+    ) -> Vec<(u64, T)> =
+        array_tests(cmd("ARGREP").arg(key).arg(start).arg(end), tests, options).arg("WITHVALUES");
+    fn arinfo<K>(key: K) -> BTreeMap<String, Value> = cmd("ARINFO").arg(key);
+    fn arinfo_full<K>(key: K) -> BTreeMap<String, Value> = cmd("ARINFO").arg(key).arg("FULL");
+    /// Adds items behind the last one that `arinsert` added, and gives the place of the last.
+    fn arinsert<K, V>(key: K, items: &[V]) -> u64 = cmd("ARINSERT").arg(key).args(items);
+    /// The items that were inserted last, oldest first, or newest first if `is_reversed`.
+    fn arlastitems[T]<K>(key: K, count: u64, is_reversed: bool) -> Vec<Option<T>> =
+        cmd("ARLASTITEMS").arg(key).arg(count).flag("REV", is_reversed);
+    /// One more than the highest place that is used.
+    fn arlen<K>(key: K) -> u64 = cmd("ARLEN").arg(key);
+    fn armget[T]<K>(key: K, places: &[u64]) -> Vec<Option<T>> = cmd("ARMGET").arg(key).args(places);
+    /// How many of the places are new.
+    fn armset<K, V>(key: K, items: &[(u64, V)]) -> i64 = cmd("ARMSET").arg(key).pairs(items);
+    /// Where `arinsert` goes on, or None if there are no more places.
+    fn arnext<K>(key: K) -> Option<u64> = cmd("ARNEXT").arg(key);
+    /// A number, or None if the range has none.
+    fn arop[T]<K>(key: K, start: u64, end: u64, operation: ArrayOperation) -> Option<T> =
+        cmd("AROP").arg(key).arg(start).arg(end).with(operation);
+    /// Like `arinsert`, but it uses only `size` places, over and over.
+    fn arring<K, V>(key: K, size: u64, items: &[V]) -> u64 = cmd("ARRING").arg(key).arg(size).args(items);
+    /// The items that there are between two places.
+    fn arscan[T]<K>(key: K, start: u64, end: u64, limit: Option<u64>) -> Vec<(u64, T)> =
+        cmd("ARSCAN").arg(key).arg(start).arg(end).option("LIMIT", limit);
+    /// Has `arinsert` go on at a place. False if there is no array.
+    fn arseek<K>(key: K, place: u64) -> bool = cmd("ARSEEK").arg(key).arg(place);
+    /// Sets items from a place on, and gives how many of the places are new.
+    fn arset<K, V>(key: K, place: u64, items: &[V]) -> i64 = cmd("ARSET").arg(key).arg(place).args(items);
+
     // ---- HyperLogLogs
 
     fn pfadd<K, V>(key: K, items: &[V]) -> bool = cmd("PFADD").arg(key).args(items);
@@ -376,6 +584,10 @@ commands! {
     // ---- Streams
 
     fn xack<K, G, I>(key: K, group: G, ids: &[I]) -> i64 = cmd("XACK").arg(key).arg(group).args(ids);
+    /// Acknowledges entries and deletes them. One number for each: 1 if it is gone, 2 if `references` kept it, and -1
+    /// if the group didn't have it.
+    fn xackdel<K, G, I>(key: K, group: G, references: References, ids: &[I]) -> Vec<i64> =
+        cmd("XACKDEL").arg(key).arg(group).with(references).arg("IDS").counted(ids);
     /// The entry's ID. An ID of `*` lets Redis choose.
     fn xadd<K, I, F, V>(key: K, id: I, fields: &[(F, V)]) -> String = cmd("XADD").arg(key).arg(id).pairs(fields);
     /// None if there was no stream and the options asked for one.
@@ -386,6 +598,9 @@ commands! {
         cmd("XAUTOCLAIM").arg(key).arg(group).arg(consumer).arg(idle).arg(start).arg("COUNT").arg(count);
     fn xautoclaim_justid<K, G, C, I>(key: K, group: G, consumer: C, idle: u64, start: I, count: u64) -> Vec<Value> =
         cmd("XAUTOCLAIM").arg(key).arg(group).arg(consumer).arg(idle).arg(start).arg("COUNT").arg(count).arg("JUSTID");
+    /// How long and how many of each producer's entries the server remembers for `Once`. The time is in seconds.
+    fn xcfgset<K>(key: K, seconds: Option<u64>, count: Option<u64>) -> () =
+        cmd("XCFGSET").arg(key).option("IDMP-DURATION", seconds).option("IDMP-MAXSIZE", count);
     fn xclaim<K, G, C, I>(key: K, group: G, consumer: C, idle: u64, ids: &[I], options: ClaimOptions) -> Vec<Entry> =
         cmd("XCLAIM").arg(key).arg(group).arg(consumer).arg(idle).args(ids).with(options);
     fn xclaim_justid<K, G, C, I>(
@@ -393,6 +608,13 @@ commands! {
     ) -> Vec<String> =
         cmd("XCLAIM").arg(key).arg(group).arg(consumer).arg(idle).args(ids).with(options).arg("JUSTID");
     fn xdel<K, I>(key: K, ids: &[I]) -> i64 = cmd("XDEL").arg(key).args(ids);
+    /// One number for each entry: 1 if it is gone, 2 if `references` kept it, and -1 if there was none.
+    fn xdelex<K, I>(key: K, references: References, ids: &[I]) -> Vec<i64> =
+        cmd("XDELEX").arg(key).with(references).arg("IDS").counted(ids);
+    /// Like `xgroup_create`, for a group that has read so many entries already.
+    fn xgroup_create_entriesread<K, G, I>(key: K, group: G, id: I, makes_stream: bool, entries_read: i64) -> () =
+        cmd("XGROUP").arg("CREATE").arg(key).arg(group).arg(id).flag("MKSTREAM", makes_stream)
+            .arg("ENTRIESREAD").arg(entries_read);
     /// Makes a group that starts behind `id`, or at the end if that is `$`.
     fn xgroup_create<K, G, I>(key: K, group: G, id: I, makes_stream: bool) -> () =
         cmd("XGROUP").arg("CREATE").arg(key).arg(group).arg(id).flag("MKSTREAM", makes_stream);
@@ -403,6 +625,8 @@ commands! {
         cmd("XGROUP").arg("DELCONSUMER").arg(key).arg(group).arg(consumer);
     fn xgroup_destroy<K, G>(key: K, group: G) -> bool = cmd("XGROUP").arg("DESTROY").arg(key).arg(group);
     fn xgroup_setid<K, G, I>(key: K, group: G, id: I) -> () = cmd("XGROUP").arg("SETID").arg(key).arg(group).arg(id);
+    fn xgroup_setid_entriesread<K, G, I>(key: K, group: G, id: I, entries_read: i64) -> () =
+        cmd("XGROUP").arg("SETID").arg(key).arg(group).arg(id).arg("ENTRIESREAD").arg(entries_read);
     fn xinfo_consumers<K, G>(key: K, group: G) -> Vec<BTreeMap<String, Value>> =
         cmd("XINFO").arg("CONSUMERS").arg(key).arg(group);
     fn xinfo_groups<K>(key: K) -> Vec<BTreeMap<String, Value>> = cmd("XINFO").arg("GROUPS").arg(key);
@@ -410,6 +634,13 @@ commands! {
     fn xinfo_stream_full<K>(key: K, count: u64) -> BTreeMap<String, Value> =
         cmd("XINFO").arg("STREAM").arg(key).arg("FULL").arg("COUNT").arg(count);
     fn xlen<K>(key: K) -> i64 = cmd("XLEN").arg(key);
+    /// Gives entries back to the group for another consumer, and gives how many it had. `deliveries` sets their count.
+    /// With `is_forced` it takes entries that nobody had, too.
+    fn xnack<K, G, I>(
+        key: K, group: G, refusal: Refusal, ids: &[I], deliveries: Option<u64>, is_forced: bool
+    ) -> i64 =
+        cmd("XNACK").arg(key).arg(group).with(refusal).arg("IDS").counted(ids).option("RETRYCOUNT", deliveries)
+            .flag("FORCE", is_forced);
     fn xpending<K, G>(key: K, group: G) -> Pending = cmd("XPENDING").arg(key).arg(group);
     /// Entries that a group's consumers have had for at least `idle` milliseconds.
     fn xpending_range<K, G, A, B>(key: K, group: G, idle: u64, start: A, end: B, count: u64) -> Vec<PendingEntry> =
@@ -429,11 +660,22 @@ commands! {
         group: G, consumer: C, streams: &[(K, I)], options: ReadOptions
     ) -> Vec<(N, Vec<Entry>)> =
         streams_of(cmd("XREADGROUP").arg("GROUP").arg(group).arg(consumer).with(options), streams);
+    /// Like `xreadgroup` with an ID of `>`, but first come the entries that another consumer has had for at least
+    /// `idle` milliseconds.
+    fn xreadgroup_claim[N]<G, C, K>(
+        group: G, consumer: C, idle: u64, keys: &[K], options: ReadOptions
+    ) -> Vec<(N, Vec<Redelivered>)> =
+        cmd("XREADGROUP").arg("GROUP").arg(group).arg(consumer).arg("CLAIM").arg(idle).with(options).arg("STREAMS")
+            .args(keys).args(&vec![">"; keys.len()]);
     fn xrevrange<K, A, B>(key: K, end: A, start: B, count: Option<u64>) -> Vec<Entry> =
         cmd("XREVRANGE").arg(key).arg(end).arg(start).option("COUNT", count);
     fn xsetid<K, I>(key: K, id: I) -> () = cmd("XSETID").arg(key).arg(id);
+    fn xsetid_with<K, I>(key: K, id: I, options: XsetidOptions) -> () = cmd("XSETID").arg(key).arg(id).with(options);
     /// How many entries were removed.
     fn xtrim<K>(key: K, trim: Trim) -> i64 = cmd("XTRIM").arg(key).with(trim);
+    /// `limit` is the most entries to remove at once, for the trims that start with `About`.
+    fn xtrim_with<K>(key: K, trim: Trim, limit: Option<u64>, references: References) -> i64 =
+        cmd("XTRIM").arg(key).with(trim).option("LIMIT", limit).with(references);
 
     // ---- Scripts and functions. `Script` runs one without sending it each time.
 
@@ -501,7 +743,11 @@ commands! {
     fn client_list_type<>(kind: &str) -> Clients = cmd("CLIENT").arg("LIST").arg("TYPE").arg(kind);
     fn client_list_id<>(ids: &[i64]) -> Clients = cmd("CLIENT").arg("LIST").arg("ID").args(ids);
     fn client_no_evict<>(is_on: bool) -> () = cmd("CLIENT").arg("NO-EVICT").arg(on_or_off(is_on));
+    /// Whether this connection's commands leave alone when keys were last used.
+    fn client_no_touch<>(is_on: bool) -> () = cmd("CLIENT").arg("NO-TOUCH").arg(on_or_off(is_on));
     fn client_pause<>(milliseconds: u64, pause: Pause) -> () = cmd("CLIENT").arg("PAUSE").arg(milliseconds).with(pause);
+    /// Says which library this is, as `lib-name` or `lib-ver`.
+    fn client_setinfo<>(attribute: &str, value: &str) -> () = cmd("CLIENT").arg("SETINFO").arg(attribute).arg(value);
     fn client_setname<N>(name: N) -> () = cmd("CLIENT").arg("SETNAME").arg(name);
     fn client_tracking<>(is_on: bool, options: TrackingOptions) -> () =
         cmd("CLIENT").arg("TRACKING").arg(on_or_off(is_on)).with(options);
@@ -532,6 +778,15 @@ commands! {
     fn acl_setuser<A>(user: &str, rules: &[A]) -> () = cmd("ACL").arg("SETUSER").arg(user).args(rules);
     fn acl_users<>() -> Vec<String> = cmd("ACL").arg("USERS");
     fn acl_whoami<>() -> String = cmd("ACL").arg("WHOAMI");
+    /// `BACKUP`: writes files that make a whole backup, into the folder that the setting `backupdirname` names.
+    fn backup_start<>() -> () = cmd("BACKUP").arg("START");
+    /// Ends the backup, whose files don't change afterwards.
+    fn backup_seal<>() -> () = cmd("BACKUP").arg("SEAL");
+    /// Removes the files of a sealed backup.
+    fn backup_cleanup<>() -> () = cmd("BACKUP").arg("CLEANUP");
+    fn backup_abort<>() -> () = cmd("BACKUP").arg("ABORT");
+    fn backup_list<>() -> Vec<String> = cmd("BACKUP").arg("LIST");
+    fn backup_status<>() -> BTreeMap<String, Value> = cmd("BACKUP").arg("STATUS");
     fn bgrewriteaof<>() -> String = cmd("BGREWRITEAOF");
     fn bgsave<>(is_scheduled: bool) -> String = cmd("BGSAVE").flag("SCHEDULE", is_scheduled);
     /// `COMMAND`: the traits of every command.
@@ -553,6 +808,12 @@ commands! {
     fn failover_abort<>() -> () = cmd("FAILOVER").arg("ABORT");
     fn flushall<>(flush: Flush) -> () = cmd("FLUSHALL").with(flush);
     fn flushdb<>(flush: Flush) -> () = cmd("FLUSHDB").with(flush);
+    /// Finds the keys that take the most time or traffic, until `hotkeys_stop`.
+    fn hotkeys_start<>(options: HotkeysOptions) -> () = cmd("HOTKEYS").arg("START").with(options);
+    /// None if nothing was measured.
+    fn hotkeys_get<>() -> Option<Vec<BTreeMap<String, Value>>> = cmd("HOTKEYS").arg("GET");
+    fn hotkeys_stop<>() -> () = cmd("HOTKEYS").arg("STOP");
+    fn hotkeys_reset<>() -> () = cmd("HOTKEYS").arg("RESET");
     fn info<>() -> Info = cmd("INFO");
     fn info_of<S>(sections: &[S]) -> Info = cmd("INFO").args(sections);
     /// Seconds since 1970.
@@ -640,6 +901,25 @@ commands! {
     fn cluster_links<>() -> Vec<BTreeMap<String, Value>> = cmd("CLUSTER").arg("LINKS");
     fn cluster_meet<>(host: &str, port: u16) -> () = cmd("CLUSTER").arg("MEET").arg(host).arg(port);
     fn cluster_myid<>() -> String = cmd("CLUSTER").arg("MYID");
+    fn cluster_myshardid<>() -> String = cmd("CLUSTER").arg("MYSHARDID");
+    /// Has this node take ranges of slots over, and gives the task's ID. From Redis 8.4 on.
+    fn cluster_migration_import<>(ranges: &[(u16, u16)]) -> String =
+        cmd("CLUSTER").arg("MIGRATION").arg("IMPORT").pairs(ranges);
+    /// How many tasks were stopped. None stops all.
+    fn cluster_migration_cancel<>(task: Option<&str>) -> i64 =
+        task_or_all(cmd("CLUSTER").arg("MIGRATION").arg("CANCEL"), task);
+    fn cluster_migration_status<>(task: Option<&str>) -> Vec<BTreeMap<String, Value>> =
+        task_or_all(cmd("CLUSTER").arg("MIGRATION").arg("STATUS"), task);
+    /// Each slot from `first` to `last` that the node has, and what is known of it.
+    fn cluster_slot_stats<>(first: u16, last: u16) -> Vec<(u16, BTreeMap<String, Value>)> =
+        cmd("CLUSTER").arg("SLOT-STATS").arg("SLOTSRANGE").arg(first).arg(last);
+    /// The slots with the most or the least of something, such as `key-count`.
+    fn cluster_slot_stats_orderby<>(
+        metric: &str, limit: Option<u64>, order: Order
+    ) -> Vec<(u16, BTreeMap<String, Value>)> =
+        cmd("CLUSTER").arg("SLOT-STATS").arg("ORDERBY").arg(metric).option("LIMIT", limit).with(order);
+    /// Deletes the keys of slots that the node doesn't have.
+    fn trimslots<>(ranges: &[(u16, u16)]) -> () = cmd("TRIMSLOTS").arg("RANGES").arg(ranges.len()).pairs(ranges);
     /// A line for each node, as Redis's documentation describes.
     fn cluster_nodes<>() -> String = cmd("CLUSTER").arg("NODES");
     fn cluster_replicas<>(node: &str) -> Vec<String> = cmd("CLUSTER").arg("REPLICAS").arg(node);
@@ -661,6 +941,13 @@ commands! {
 
 /// Has a search give everything that it knows of a member.
 const DETAILS: [&str; 3] = ["WITHDIST", "WITHHASH", "WITHCOORD"];
+
+fn task_or_all(command: Command, task: Option<&str>) -> Command {
+    match task {
+        Some(task) => command.arg("ID").arg(task),
+        None => command.arg("ALL"),
+    }
+}
 
 fn on_or_off(is_on: bool) -> &'static str {
     if is_on { "ON" } else { "OFF" }

@@ -56,11 +56,31 @@ words! {
     End { Lowest = "MIN", Highest = "MAX" }
     /// What the indexes of `bitcount` and `bitpos` count.
     Unit { Bytes = "BYTE", Bits = "BIT" }
-    BitOperation { And = "AND", Or = "OR", Xor = "XOR", Not = "NOT" }
+    /// The last four are of Redis 8.2. They compare the first key X with the others.
+    BitOperation {
+        And = "AND",
+        Or = "OR",
+        Xor = "XOR",
+        Not = "NOT",
+        /// In X but in none of the others.
+        Diff = "DIFF",
+        /// In one of the others but not in X.
+        Diff1 = "DIFF1",
+        /// In X and in one of the others.
+        AndOr = "ANDOR",
+        /// In exactly one of the keys.
+        One = "ONE",
+    }
     /// What `bitfield` does when a number leaves its range, from there on.
     Overflow { Wrap = "WRAP", Saturate = "SAT", Fail = "FAIL" }
     /// How the scores of a member that is in several sets become one.
-    Aggregate { Sum = "", Lowest = "AGGREGATE" | "MIN", Highest = "AGGREGATE" | "MAX" }
+    Aggregate {
+        Sum = "",
+        Lowest = "AGGREGATE" | "MIN",
+        Highest = "AGGREGATE" | "MAX",
+        /// Counts the sets that have the member, each by its weight.
+        Count = "AGGREGATE" | "COUNT",
+    }
     Distance { Meters = "M", Kilometers = "KM", Feet = "FT", Miles = "MI" }
     Order { Default = "", Ascending = "ASC", Descending = "DESC" }
     /// Whether a flush happens in the background.
@@ -74,6 +94,26 @@ words! {
     /// Whether `cluster_reset` also gives the node a new ID.
     ClusterReset { Soft = "SOFT", Hard = "HARD" }
     ClusterFailover { Default = "", Force = "FORCE", TakeOver = "TAKEOVER" }
+    /// What becomes of the references that consumer groups have to a stream's removed entries.
+    References {
+        Default = "",
+        Keep = "KEEPREF",
+        Delete = "DELREF",
+        /// Removes only entries that every group has acknowledged.
+        Acknowledged = "ACKED",
+    }
+    /// Why `xnack` gives entries back.
+    Refusal {
+        /// The consumer is going away. It doesn't count as a delivery.
+        Silent = "SILENT",
+        Fail = "FAIL",
+        /// No consumer can handle them.
+        Fatal = "FATAL",
+    }
+    /// Whether several items are moved one after another, which reverses them if both sides are the same, or together.
+    Moving { OneByOne = "OBO", Together = "BULK" }
+    /// How a vector set stores its vectors.
+    Quantization { Default = "", None = "NOQUANT", Binary = "BIN", Int8 = "Q8" }
 }
 
 /// When a key goes away.
@@ -105,6 +145,301 @@ pub(crate) fn getex_expiry(command: Command, expiry: Expiry) -> Command {
     expiry.add(command, "PERSIST", "")
 }
 
+/// Whether a write to several fields of a hash or members of a set goes ahead.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum WhenAll {
+    Always,
+    /// Only if none of them is there yet.
+    New,
+    /// Only if all of them are there already.
+    Existing,
+}
+
+impl WhenAll {
+    pub(crate) fn add(self, command: Command, new: &str, existing: &str) -> Command {
+        match self {
+            WhenAll::Always => command,
+            WhenAll::New => command.arg(new),
+            WhenAll::Existing => command.arg(existing),
+        }
+    }
+}
+
+/// `set`'s expiry, which takes the key's away unless told otherwise.
+pub(crate) fn set_expiry(command: Command, expiry: Expiry) -> Command {
+    expiry.add(command, "", "KEEPTTL")
+}
+
+/// What a string has to be for `set_if` and `delex`. A digest is what `digest` gives.
+#[derive(Clone, Debug)]
+pub enum Compare {
+    Is(Vec<u8>),
+    IsNot(Vec<u8>),
+    DigestIs(String),
+    DigestIsNot(String),
+}
+
+impl Arguments for Compare {
+    fn add_to(self, command: Command) -> Command {
+        match self {
+            Compare::Is(value) => command.arg("IFEQ").arg(value),
+            Compare::IsNot(value) => command.arg("IFNE").arg(value),
+            Compare::DigestIs(digest) => command.arg("IFDEQ").arg(digest),
+            Compare::DigestIsNot(digest) => command.arg("IFDNE").arg(digest),
+        }
+    }
+}
+
+/// The bounds and the expiry of `increx`.
+#[derive(Clone, Copy, Debug)]
+pub struct IncrexOptions<N> {
+    pub lowest: Option<N>,
+    pub highest: Option<N>,
+    /// Stops at a bound. Otherwise a number that would leave them isn't changed.
+    pub saturates: bool,
+    /// `Expiry::Unchanged` leaves the key's as it is.
+    pub expiry: Expiry,
+    /// Sets the expiry only if the key has none.
+    pub only_first_expiry: bool,
+}
+
+impl<N> Default for IncrexOptions<N> {
+    fn default() -> IncrexOptions<N> {
+        IncrexOptions {
+            lowest: None,
+            highest: None,
+            saturates: false,
+            expiry: Expiry::Unchanged,
+            only_first_expiry: false,
+        }
+    }
+}
+
+impl<N: Argument> Arguments for IncrexOptions<N> {
+    fn add_to(self, command: Command) -> Command {
+        let command = command.flag("SATURATE", self.saturates).option("LBOUND", self.lowest);
+        getex_expiry(command.option("UBOUND", self.highest), self.expiry).flag("ENX", self.only_first_expiry)
+    }
+}
+
+/// How many items to move.
+#[derive(Clone, Copy, Debug)]
+pub enum Amount {
+    UpTo(u64),
+    /// All of them or none.
+    Exactly(u64),
+}
+
+impl Arguments for Amount {
+    fn add_to(self, command: Command) -> Command {
+        match self {
+            Amount::UpTo(count) => command.arg("COUNT").arg(count),
+            Amount::Exactly(count) => command.arg("EXACTLY").arg(count),
+        }
+    }
+}
+
+/// Which members `zmove` takes.
+#[derive(Clone, Copy, Debug)]
+pub enum Taken {
+    From(End),
+    /// Those with a score from the first to the second.
+    ByScore(f64, f64),
+}
+
+impl Arguments for Taken {
+    fn add_to(self, command: Command) -> Command {
+        match self {
+            Taken::From(end) => command.with(end),
+            Taken::ByScore(lowest, highest) => command.arg("BYSCORE").arg(lowest).arg(highest),
+        }
+    }
+}
+
+/// How `argrep` tests an item.
+#[derive(Clone, Debug)]
+pub enum ArrayTest {
+    Is(Vec<u8>),
+    /// It has this text in it.
+    Has(Vec<u8>),
+    /// A pattern such as `a*`.
+    Glob(Vec<u8>),
+    /// A regular expression.
+    Regex(Vec<u8>),
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ArgrepOptions {
+    /// An item has to pass every test, and not just one.
+    pub needs_all: bool,
+    pub ignores_case: bool,
+    pub limit: Option<u64>,
+}
+
+pub(crate) fn array_tests(mut command: Command, tests: &[ArrayTest], options: ArgrepOptions) -> Command {
+    for test in tests {
+        command = match test {
+            ArrayTest::Is(text) => command.arg("EXACT").arg(text),
+            ArrayTest::Has(text) => command.arg("MATCH").arg(text),
+            ArrayTest::Glob(pattern) => command.arg("GLOB").arg(pattern),
+            ArrayTest::Regex(pattern) => command.arg("RE").arg(pattern),
+        };
+    }
+    command
+        .arg(if options.needs_all { "AND" } else { "OR" })
+        .flag("NOCASE", options.ignores_case)
+        .option("LIMIT", options.limit)
+}
+
+/// What `arop` makes of a range's items.
+#[derive(Clone, Debug)]
+pub enum ArrayOperation {
+    Sum,
+    Lowest,
+    Highest,
+    And,
+    Or,
+    Xor,
+    /// Counts the items that are equal to this.
+    CountOf(Vec<u8>),
+    /// Counts the items that are there.
+    Used,
+}
+
+impl Arguments for ArrayOperation {
+    fn add_to(self, command: Command) -> Command {
+        match self {
+            ArrayOperation::Sum => command.arg("SUM"),
+            ArrayOperation::Lowest => command.arg("MIN"),
+            ArrayOperation::Highest => command.arg("MAX"),
+            ArrayOperation::And => command.arg("AND"),
+            ArrayOperation::Or => command.arg("OR"),
+            ArrayOperation::Xor => command.arg("XOR"),
+            ArrayOperation::CountOf(item) => command.arg("MATCH").arg(item),
+            ArrayOperation::Used => command.arg("USED"),
+        }
+    }
+}
+
+/// What `hotkeys_start` measures and for how long.
+#[derive(Clone, Debug, Default)]
+pub struct HotkeysOptions {
+    pub counts_time: bool,
+    pub counts_bytes: bool,
+    /// How many keys to give.
+    pub count: Option<u64>,
+    /// Seconds.
+    pub duration: Option<u64>,
+    /// Looks at one in so many commands.
+    pub sample: Option<u64>,
+    /// Only keys of these slots.
+    pub slots: Vec<u16>,
+}
+
+impl Arguments for HotkeysOptions {
+    fn add_to(self, command: Command) -> Command {
+        let command = command
+            .arg("METRICS")
+            .arg(self.counts_time as u8 + self.counts_bytes as u8)
+            .flag("CPU", self.counts_time)
+            .flag("NET", self.counts_bytes)
+            .option("COUNT", self.count)
+            .option("DURATION", self.duration)
+            .option("SAMPLE", self.sample);
+        if self.slots.is_empty() { command } else { command.arg("SLOTS").counted(&self.slots) }
+    }
+}
+
+/// A vector's numbers as Redis takes them fastest.
+pub(crate) fn blob(vector: &[f32]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for number in vector {
+        out.extend_from_slice(&number.to_le_bytes());
+    }
+    out
+}
+
+#[derive(Clone, Debug)]
+pub struct VaddOptions {
+    pub quantization: Quantization,
+    /// Works out the new element's place in the background.
+    pub is_threaded: bool,
+    /// How hard to look for the best place. Redis takes 200 if it isn't told.
+    pub effort: Option<u64>,
+    /// JSON that `vsim` can filter by.
+    pub attributes: Option<String>,
+    /// How many neighbors each element has.
+    pub links: Option<u64>,
+}
+
+impl Default for VaddOptions {
+    fn default() -> VaddOptions {
+        VaddOptions {
+            quantization: Quantization::Default,
+            is_threaded: false,
+            effort: None,
+            attributes: None,
+            links: None,
+        }
+    }
+}
+
+impl Arguments for VaddOptions {
+    fn add_to(self, command: Command) -> Command {
+        command
+            .flag("CAS", self.is_threaded)
+            .with(self.quantization)
+            .option("EF", self.effort)
+            .option("SETATTR", self.attributes)
+            .option("M", self.links)
+    }
+}
+
+/// What `vsim` looks for: what is like an element or like a vector.
+#[derive(Clone, Debug)]
+pub enum Like {
+    Element(Vec<u8>),
+    Vector(Vec<f32>),
+}
+
+impl Arguments for Like {
+    fn add_to(self, command: Command) -> Command {
+        match self {
+            Like::Element(element) => command.arg("ELE").arg(element),
+            Like::Vector(vector) => command.arg("FP32").arg(blob(&vector)),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct VsimOptions {
+    pub count: Option<u64>,
+    /// How far an element may be, from 0 to 1.
+    pub farthest: Option<f64>,
+    /// How hard to look.
+    pub effort: Option<u64>,
+    /// An expression over the attributes, such as `.year > 1980`.
+    pub filter: Option<String>,
+    pub filter_effort: Option<u64>,
+    /// Looks at every element, which is slow and exact.
+    pub is_exact: bool,
+    /// Searches in the server's main thread.
+    pub is_unthreaded: bool,
+}
+
+impl Arguments for VsimOptions {
+    fn add_to(self, command: Command) -> Command {
+        command
+            .option("COUNT", self.count)
+            .option("EPSILON", self.farthest)
+            .option("EF", self.effort)
+            .option("FILTER", self.filter)
+            .option("FILTER-EF", self.filter_effort)
+            .flag("TRUTH", self.is_exact)
+            .flag("NOTHREAD", self.is_unthreaded)
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct SetOptions {
     pub when: When,
@@ -119,7 +454,7 @@ impl Default for SetOptions {
 
 impl Arguments for SetOptions {
     fn add_to(self, command: Command) -> Command {
-        self.expiry.add(command.with(self.when), "", "KEEPTTL")
+        set_expiry(command.with(self.when), self.expiry)
     }
 }
 
@@ -409,20 +744,64 @@ impl Arguments for Trim {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct XaddOptions {
     /// Adds nothing if there is no such stream.
     pub only_existing: bool,
     pub trim: Option<Trim>,
+    /// The most entries to remove at once, for the trims that start with `About`.
+    pub limit: Option<u64>,
+    pub references: References,
+    pub once: Option<Once>,
+}
+
+impl Default for XaddOptions {
+    fn default() -> XaddOptions {
+        XaddOptions { only_existing: false, trim: None, limit: None, references: References::Default, once: None }
+    }
+}
+
+/// Keeps an entry from being added twice. The server remembers what each producer sent lately.
+#[derive(Clone, Debug)]
+pub enum Once {
+    /// The producer and its ID for the entry.
+    ById(Vec<u8>, Vec<u8>),
+    /// The producer. The entry's own content is what tells it from others.
+    ByContent(Vec<u8>),
+}
+
+impl Arguments for Once {
+    fn add_to(self, command: Command) -> Command {
+        match self {
+            Once::ById(producer, id) => command.arg("IDMP").arg(producer).arg(id),
+            Once::ByContent(producer) => command.arg("IDMPAUTO").arg(producer),
+        }
+    }
 }
 
 impl Arguments for XaddOptions {
     fn add_to(self, command: Command) -> Command {
-        let command = command.flag("NOMKSTREAM", self.only_existing);
+        let mut command = command.flag("NOMKSTREAM", self.only_existing).with(self.references);
+        if let Some(once) = self.once {
+            command = command.with(once);
+        }
         match self.trim {
-            Some(trim) => command.with(trim),
+            Some(trim) => command.with(trim).option("LIMIT", self.limit),
             None => command,
         }
+    }
+}
+
+/// What a stream says of its past, for `xsetid_with`.
+#[derive(Clone, Debug, Default)]
+pub struct XsetidOptions {
+    pub entries_added: Option<u64>,
+    pub last_deleted: Option<String>,
+}
+
+impl Arguments for XsetidOptions {
+    fn add_to(self, command: Command) -> Command {
+        command.option("ENTRIESADDED", self.entries_added).option("MAXDELETEDID", self.last_deleted)
     }
 }
 
@@ -434,16 +813,25 @@ pub struct ReadOptions {
     pub block: Option<u64>,
     /// Counts entries as acknowledged at once. Only `xreadgroup` takes it.
     pub needs_no_ack: bool,
+    /// The most entries of all streams together, from Redis 8.10 on.
+    pub total_count: Option<u64>,
+    /// About how many bytes of entries to give, from Redis 8.10 on.
+    pub total_bytes: Option<u64>,
 }
 
 impl Arguments for ReadOptions {
     fn add_to(self, command: Command) -> Command {
-        command.option("COUNT", self.count).option("BLOCK", self.block).flag("NOACK", self.needs_no_ack)
+        command
+            .option("COUNT", self.count)
+            .option("MAXCOUNT", self.total_count)
+            .option("MAXSIZE", self.total_bytes)
+            .option("BLOCK", self.block)
+            .flag("NOACK", self.needs_no_ack)
     }
 }
 
 /// How `xclaim` changes the entries that it takes over.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct ClaimOptions {
     /// Milliseconds since the last delivery.
     pub idle: Option<u64>,
@@ -452,6 +840,8 @@ pub struct ClaimOptions {
     pub deliveries: Option<u64>,
     /// Takes entries over that nobody had yet.
     pub is_forced: bool,
+    /// The last entry that the group was given.
+    pub last: Option<String>,
 }
 
 impl Arguments for ClaimOptions {
@@ -461,6 +851,7 @@ impl Arguments for ClaimOptions {
             .option("TIME", self.time)
             .option("RETRYCOUNT", self.deliveries)
             .flag("FORCE", self.is_forced)
+            .option("LASTID", self.last)
     }
 }
 
@@ -473,6 +864,8 @@ pub struct KillOptions {
     pub user: Option<String>,
     pub address: Option<String>,
     pub local_address: Option<String>,
+    /// Connected for more than so many seconds. Redis 7.4 and later know it.
+    pub older_than: Option<u64>,
     /// Closes the caller's own connection too.
     pub includes_me: bool,
 }
@@ -485,6 +878,7 @@ impl Arguments for KillOptions {
             .option("USER", self.user)
             .option("ADDR", self.address)
             .option("LADDR", self.local_address)
+            .option("MAXAGE", self.older_than)
             .arg("SKIPME")
             .arg(if self.includes_me { "no" } else { "yes" })
     }

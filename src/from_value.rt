@@ -41,6 +41,7 @@ impl FromValue for i64 {
         match value {
             Value::Integer(number) => Ok(number),
             Value::Attributed(_, value) => i64::from_value(*value),
+            Value::Error(message) => Err(Error::Redis(message)),
             value => match String::from_value(value) {
                 Ok(text) => text.parse::<i64>().map_err(|_| Error::Type("an integer")),
                 Err(_) => Err(Error::Type("an integer")),
@@ -81,6 +82,7 @@ impl FromValue for f64 {
             Value::Double(number) => Ok(number),
             Value::Integer(number) => Ok(number as f64),
             Value::Attributed(_, value) => f64::from_value(*value),
+            Value::Error(message) => Err(Error::Redis(message)),
             value => match String::from_value(value) {
                 Ok(text) => text.parse::<f64>().map_err(|_| Error::Type("a number")),
                 Err(_) => Err(Error::Type("a number")),
@@ -98,6 +100,7 @@ impl FromValue for bool {
             Value::Integer(1) => Ok(true),
             Value::Status(text) if text == "OK" => Ok(true),
             Value::Attributed(_, value) => bool::from_value(*value),
+            Value::Error(message) => Err(Error::Redis(message)),
             _ => Err(Error::Type("a boolean")),
         }
     }
@@ -111,6 +114,7 @@ impl FromValue for Vec<u8> {
             Value::Integer(number) => Ok(number.to_string().into_bytes()),
             Value::Double(number) => Ok(number.to_string().into_bytes()),
             Value::Attributed(_, value) => Vec::<u8>::from_value(*value),
+            Value::Error(message) => Err(Error::Redis(message)),
             _ => Err(Error::Type("a string")),
         }
     }
@@ -119,6 +123,16 @@ impl FromValue for Vec<u8> {
 impl FromValue for String {
     fn from_value(value: Value) -> Result<String> {
         String::from_utf8(Vec::<u8>::from_value(value)?).map_err(|_| Error::Type("UTF-8"))
+    }
+}
+
+/// For a list whose items may each have failed, such as a pipeline's replies.
+impl<T: FromValue> FromValue for Result<T> {
+    fn from_value(value: Value) -> Result<Result<T>> {
+        match value {
+            Value::Error(message) => Ok(Err(Error::Redis(message))),
+            value => Ok(Ok(T::from_value(value)?)),
+        }
     }
 }
 

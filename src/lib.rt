@@ -42,7 +42,9 @@ pub use commands::Commands;
 pub use connection::Connection;
 pub use encode::encode;
 pub use error::{Error, Result};
-pub use found::{Claimed, ClientInfo, Clients, Entry, Found, Info, Pending, PendingEntry, Slow, Ttl};
+pub use found::{
+    Claimed, ClientInfo, Clients, Entry, Found, Info, Pending, PendingEntry, RawVector, Redelivered, Similar, Slow, Ttl,
+};
 pub use from_value::FromValue;
 pub use ledger::Ledger;
 pub use monitor::{Monitor, Monitored};
