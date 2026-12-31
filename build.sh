@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Proves the library and programs that use it, and builds those: build/tour, or build/NAME for each .rt file that it is
-# given. With --unproved it leaves the proofs out.
+# given. With --unproved it leaves the proofs out. Programs behind --tls can use the `redis_tls` crate, which needs a C
+# compiler and OpenSSL's headers.
 # RATTLE is the `rattle` folder of a bootstrapped checkout of Rattle. The proofs of its library are made once, and
 # kept in RATTLE_PROOFS.
 set -euo pipefail
@@ -11,15 +12,21 @@ compiler=${RATTLE_COMPILER:-$rattle/build/rattle}
 libraries=${RATTLE_LIBRARIES:-$rattle/build/stage5}
 crates=(core os access heap global alloc std)
 [ -x "$compiler" ] || { echo "error: $compiler is missing. Set RATTLE, and see the README." >&2; exit 1; }
-proved=1
-if [ "${1:-}" = --unproved ]; then
-  proved=
-  shift
-fi
-[ $# -gt 0 ] || set -- examples/tour.rt
-for program; do
-  [ -f "$program" ] || { echo "usage: build.sh [--unproved] [PROGRAM.rt..]" >&2; exit 64; }
+proved=1 tls='' programs=()
+# Which programs can use TLS.
+declare -A secret
+for word; do
+  case $word in
+    --unproved) proved= ;;
+    --tls) tls=1 ;;
+    *)
+      [ -f "$word" ] || { echo "usage: build.sh [--unproved] [PROGRAM.rt..] [--tls PROGRAM.rt..]" >&2; exit 64; }
+      programs+=("$word") secret[$(basename "$word" .rt)]=$tls
+      ;;
+  esac
 done
+[ ${#programs[@]} -gt 0 ] || programs=(examples/tour.rt)
+set -- "${programs[@]}"
 
 export LC_ALL=C
 mkdir -p build
@@ -47,17 +54,49 @@ with_redis=("${below[@]}" --interface build/redis.rti --codegen-interface build/
 
 step interface redis build/redis.rti --codegen-output build/redis.rtc "${below[@]}" src/lib.rt
 step bodies redis build/redis.rtb "${below[@]}" src/lib.rt
+with_tls=("${with_redis[@]}" --interface build/redis_tls.rti --codegen-interface build/redis_tls.rtc)
+if [ "$tls" ]; then
+  step interface redis_tls build/redis_tls.rti --codegen-output build/redis_tls.rtc "${with_redis[@]}" tls/src/lib.rt
+  step bodies redis_tls build/redis_tls.rtb "${with_redis[@]}" tls/src/lib.rt
+fi
+
+# take PROGRAM sets what its steps need.
+take() {
+  name=$(basename "$1" .rt)
+  ours=(build/redis) above=("${with_redis[@]}")
+  if [ "${secret[$name]:-}" ]; then
+    ours+=(build/redis_tls) above=("${with_tls[@]}")
+  fi
+}
+
 for program; do
-  name=$(basename "$program" .rt)
-  step bodies "$name" "build/$name.rtb" "${with_redis[@]}" "$program"
+  take "$program"
+  step bodies "$name" "build/$name.rtb" "${above[@]}" "$program"
 done
 
-if [ ! "$proved" ]; then
+if [ ! "$proved" ] || [ "$tls" ]; then
   step object redis build/redis.rto -O3 build/redis.rtb "${bodies[@]}"
+fi
+if [ "$tls" ]; then
+  step object redis_tls build/redis_tls.rto -O3 build/redis_tls.rtb build/redis.rtb "${bodies[@]}"
+fi
+
+# compile makes the object of the program that was taken, and its C part if it has one.
+compile() {
+  step object "$name" "build/$name.rto" -O3 "build/$name.rtb" "${ours[@]/%/.rtb}" "${bodies[@]}"
+  image=()
+  if [ "${secret[$name]:-}" ]; then
+    step imports "$name" "build/$name.imports.o" "${objects[@]}" "${ours[@]/%/.rto}" "build/$name.rto"
+    "${CC:-cc}" -O2 -Wall -Wextra "build/$name.imports.o" tls/src/openssl.c -o "build/$name.image" -lssl -lcrypto
+    image=(--image "build/$name.image" --foreign-stack 262144)
+  fi
+}
+
+if [ ! "$proved" ]; then
   for program; do
-    name=$(basename "$program" .rt)
-    step object "$name" "build/$name.rto" -O3 "build/$name.rtb" build/redis.rtb "${bodies[@]}"
-    step link "$name" "build/$name" --unproved "${objects[@]}" build/redis.rto "build/$name.rto"
+    take "$program"
+    compile
+    step link "$name" "build/$name" --unproved "${image[@]}" "${objects[@]}" "${ours[@]/%/.rto}" "build/$name.rto"
     chmod +x "build/$name"
     echo "built build/$name, unproved"
   done
@@ -149,14 +188,29 @@ step contracts redis build/redis.contracts "${options[@]}" "${below[@]}" "${spec
 options+=(--contracts build/redis.contracts)
 mapfile -t answers < <(antt --antt proofs)
 step theorem redis build/redis.theorem "${options[@]}" "${below[@]}" "${answers[@]}" --untracked src/lib.rt
+if [ "$tls" ]; then
+  step contracts redis_tls build/redis_tls.contracts "${options[@]}" "${with_redis[@]}" --untracked tls/src/lib.rt
+  step theorem redis_tls build/redis_tls.theorem "${options[@]}" --contracts build/redis_tls.contracts \
+    "${with_redis[@]}" --untracked tls/src/lib.rt
+fi
 
 mapfile -t theorems < <(printf "$proofs/%s.theorem\n" "${crates[@]}")
-mapfile -t linux < <(cat "$proofs/linux.options"; printf -- '--bodies\n%s\n' "${bodies[@]}" build/redis.rtb)
+mapfile -t linux < <(cat "$proofs/linux.options"; printf -- '--bodies\n%s\n' "${bodies[@]}")
 for program; do
-  name=$(basename "$program" .rt)
-  step theorem "$name" "build/$name.theorem" "${options[@]}" "${with_redis[@]}" --untracked "$program"
-  step verdict "$name" "build/$name" -O3 "${linux[@]}" --bodies "build/$name.rtb" "${theorems[@]}" \
-    build/redis.theorem "build/$name.theorem"
+  take "$program"
+  image=() stated=()
+  if [ "${secret[$name]:-}" ]; then
+    stated=(--contracts build/redis_tls.contracts)
+  fi
+  step theorem "$name" "build/$name.theorem" "${options[@]}" "${stated[@]}" "${above[@]}" --untracked "$program"
+  mapfile -t mine < <(printf -- '--bodies\n%s\n' "${ours[@]/%/.rtb}" "build/$name.rtb")
+  if [ "${secret[$name]:-}" ]; then
+    compile
+    # That the C is safe is assumed. The verdict lists it in build/NAME.axioms.
+    image+=(--axiom 'redis_tls::*')
+  fi
+  step verdict "$name" "build/$name" -O3 "${image[@]}" "${linux[@]}" "${mine[@]}" "${theorems[@]}" \
+    "${ours[@]/%/.theorem}" "build/$name.theorem"
   chmod +x "build/$name"
   echo "proved and built build/$name"
 done
