@@ -2,6 +2,8 @@
 
 #![dialect(Rust)]
 
+mod newer;
+
 use redis::*;
 use std::collections::{BTreeMap, BTreeSet};
 use std::thread;
@@ -10,15 +12,18 @@ use std::time::{Duration, Instant, SystemTime};
 const SECOND: Duration = Duration::from_secs(1);
 
 /// What the server knows but this never calls on it, and why.
-const UNCALLED: [&str; 14] = [
+const UNCALLED: [&str; 30] = [
     // They change how a connection answers, so the client refuses them.
     "client|reply", "quit", "reset", "script|debug",
     // Between servers.
-    "psync", "replconf", "restore-asking", "sync",
+    "psync", "replconf", "restore-asking", "sync", "xidmprecord", "search.clusterinfo", "search.clusterrefresh",
+    "timeseries.clusterset", "timeseries.refreshcluster",
     // For Redis's own tests.
-    "pfdebug", "pfselftest",
+    "pfdebug", "pfselftest", "bf.debug", "cf.debug", "ft.cursor|gc",
+    // From before indexes followed hashes. They aren't documented any more.
+    "ft.add", "ft.safeadd", "ft.get", "ft.mget", "ft.del", "ft.drop", "ft.synadd",
     // `cluster.rt` calls them, and the last test here stops a server.
-    "asking", "readonly", "readwrite", "shutdown",
+    "asking", "readonly", "readwrite", "shutdown", "trimslots",
 ];
 
 fn main() {
@@ -27,6 +32,7 @@ fn main() {
     let other = Options::parse(&arguments[3]).unwrap();
     let mut client = Client::connect(&options).unwrap();
     client.config_resetstat().unwrap();
+    let has_modules = client.command_list().unwrap().iter().any(|name| name.eq_ignore_ascii_case("ft.search"));
 
     for protocol in [Protocol::Resp3, Protocol::Resp2] {
         let options = Options { protocol, ..options.clone() };
@@ -57,6 +63,13 @@ fn main() {
         replicas(&mut client, &options, &other);
         client.flushall(Flush::Now).unwrap();
         println!("{protocol:?}: every group passed");
+    }
+    if has_modules {
+        // Afterwards, since a server that has had an index looks at each key that is restored, which counts as a use.
+        for protocol in [Protocol::Resp3, Protocol::Resp2] {
+            newer::run(&mut Client::connect(&Options { protocol, ..options.clone() }).unwrap());
+            println!("{protocol:?}: every newer group passed");
+        }
     }
     caches(&options);
     sockets(&arguments[2]);
@@ -232,7 +245,7 @@ fn keys(c: &mut Client, other: &Options) {
     let options = RestoreOptions { replaces: true, is_absolute: true, idle_time: Some(1000), frequency: None };
     c.restore("back", 4_000_000_000_000, &dumped, options).unwrap();
     assert_eq!(c.pexpiretime("back").unwrap(), Ttl::Is(4_000_000_000_000));
-    assert!(c.object_idletime("back").unwrap().unwrap() >= 1000);
+    assert!(matches!(c.object_idletime("back"), Ok(Some(1000..=1005))), "{:?}", c.object_idletime("back"));
     assert_eq!(c.object_encoding("k").unwrap(), some("embstr"));
     assert_eq!(c.object_refcount("k").unwrap(), Some(1));
     assert_eq!(c.object_refcount("none").unwrap(), None);
@@ -511,9 +524,9 @@ fn streams(c: &mut Client) {
     assert_eq!(c.xadd("st", "1-1", &[("f", "a")]).unwrap(), "1-1");
     assert_eq!(c.xadd("st", "2-1", &[("f", "b")]).unwrap(), "2-1");
     assert!(c.xadd("st2", "*", &[("f", "b")]).unwrap().contains('-'));
-    let absent = XaddOptions { only_existing: true, trim: None };
+    let absent = XaddOptions { only_existing: true, ..Default::default() };
     assert_eq!(c.xadd_with("none", "*", &[("f", "b")], absent).unwrap(), None);
-    let trimmed = XaddOptions { only_existing: false, trim: Some(Trim::Length(3)) };
+    let trimmed = XaddOptions { trim: Some(Trim::Length(3)), ..Default::default() };
     assert_eq!(c.xadd_with("st", "3-1", &[("f", "c")], trimmed).unwrap(), some("3-1"));
     assert_eq!(c.xlen("st").unwrap(), 3);
     assert_eq!(c.xrange("st", "-", "+", None).unwrap(), vec![entry("1-1", "a"), entry("2-1", "b"), entry("3-1", "c")]);
@@ -815,7 +828,7 @@ fn server(c: &mut Client) {
     assert!(!c.memory_doctor().unwrap().is_empty());
     assert!(!c.memory_malloc_stats().unwrap().is_empty());
     c.memory_purge().unwrap();
-    assert!(c.module_list().unwrap().is_empty());
+    c.module_list().unwrap();
     assert_eq!(code(c.module_load("/none", &["x"])), "ERR");
     assert_eq!(code(c.module_loadex("/none", &[("a", "b")], &["x"])), "ERR");
     assert_eq!(code(c.module_unload("none")), "ERR");
@@ -991,12 +1004,15 @@ fn sockets(path: &str) {
 
 fn coverage(c: &mut Client) {
     let stats = c.info_of(&["commandstats"]).unwrap();
-    let names = c.command_list().unwrap();
+    let stats: BTreeSet<String> = stats.0.into_keys().map(|name| name.to_lowercase()).collect();
+    let names: Vec<String> = c.command_list().unwrap().into_iter().map(|name| name.to_lowercase()).collect();
     let uncalled: Vec<&String> = names
         .iter()
+        // The search module has these for itself.
+        .filter(|name| !name.starts_with("_ft.") && (!name.starts_with("ft._") || *name == "ft._list"))
         // `config` can't be called, but `config|get` can.
         .filter(|name| !names.iter().any(|other| other.starts_with(&format!("{name}|"))))
-        .filter(|name| stats.get(&format!("cmdstat_{name}")).is_none())
+        .filter(|name| !stats.contains(&format!("cmdstat_{name}")))
         .filter(|name| !UNCALLED.contains(&name.as_str()) && !name.ends_with("|help") && !name.starts_with("cluster"))
         .collect();
     assert!(uncalled.is_empty(), "never called: {uncalled:?}");

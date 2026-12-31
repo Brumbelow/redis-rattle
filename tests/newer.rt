@@ -1,0 +1,774 @@
+//! The commands that Redis has had since 7.0, and those of its modules. `commands.rt` runs these on a server that has
+//! them.
+
+#![dialect(Rust)]
+
+use redis::*;
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::{Duration, SystemTime};
+
+const MINUTE: Duration = Duration::from_secs(60);
+
+pub fn run(c: &mut Client) {
+    for group in [
+        strings, hashes, lists, sets, sorted_sets, vectors, arrays, streams, keys, server, json, filters, sketches,
+        digests, time_series, searches,
+    ] {
+        group(c);
+        c.flushdb(Flush::Now).unwrap();
+    }
+}
+
+fn some(text: &str) -> Option<String> {
+    Some(text.to_string())
+}
+
+fn list(items: &[&str]) -> Vec<String> {
+    items.iter().map(|item| item.to_string()).collect()
+}
+
+fn set(items: &[&str]) -> BTreeSet<String> {
+    list(items).into_iter().collect()
+}
+
+fn is_error<T>(outcome: Result<T>) -> bool {
+    matches!(outcome, Err(Error::Redis(_)))
+}
+
+/// Milliseconds since 1970, a minute from now.
+fn soon() -> i64 {
+    (SystemTime::now() + MINUTE).duration_since(SystemTime::UNIX_EPOCH).unwrap().as_millis() as i64
+}
+
+fn is_near(ttl: Ttl, time: u64) -> bool {
+    matches!(ttl, Ttl::Is(is) if is <= time && is + 5000 > time)
+}
+
+fn strings(c: &mut Client) {
+    c.set("s", "hello").unwrap();
+    let digest = c.digest("s").unwrap().unwrap();
+    assert_eq!(digest.len(), 16);
+    assert_eq!(c.digest("none").unwrap(), None);
+    let is = |text: &str| Compare::Is(text.as_bytes().to_vec());
+    assert!(!c.set_if("s", "x", is("other"), Expiry::Never).unwrap());
+    assert!(c.set_if("s", "x", Compare::DigestIs(digest.clone()), Expiry::After(MINUTE)).unwrap());
+    assert!(is_near(c.pttl("s").unwrap(), 60_000));
+    assert!(c.set_if("s", "y", Compare::DigestIsNot(digest), Expiry::Unchanged).unwrap());
+    assert!(is_near(c.pttl("s").unwrap(), 60_000));
+    assert_eq!(c.set_if_and_get("s", "z", is("other"), Expiry::Never).unwrap(), some("y"));
+    assert_eq!(c.set_if_and_get("s", "z", Compare::IsNot(b"other".to_vec()), Expiry::Never).unwrap(), some("y"));
+    assert_eq!(c.get("s").unwrap(), some("z"));
+    assert!(!c.delex("s", is("other")).unwrap());
+    assert!(c.delex("s", is("z")).unwrap());
+    assert!(!c.delex("s", is("z")).unwrap());
+
+    assert_eq!(c.increx("n", 5, IncrexOptions::default()).unwrap(), (5, 5));
+    let bounded = IncrexOptions { lowest: Some(0), highest: Some(7), ..Default::default() };
+    assert_eq!(c.increx("n", 5, bounded).unwrap(), (5, 0));
+    let saturated = IncrexOptions { saturates: true, expiry: Expiry::After(MINUTE), ..bounded };
+    assert_eq!(c.increx("n", 5, saturated).unwrap(), (7, 2));
+    let first = IncrexOptions { expiry: Expiry::After(MINUTE * 9), only_first_expiry: true, ..Default::default() };
+    assert_eq!(c.increx("n", -4, first).unwrap(), (3, -4));
+    assert!(is_near(c.pttl("n").unwrap(), 60_000));
+    assert_eq!(c.increx_byfloat("n", 0.5, IncrexOptions::default()).unwrap(), (3.5, 0.5));
+
+    let new = SetOptions { when: When::New, expiry: Expiry::After(MINUTE) };
+    assert!(c.msetex(&[("m1", "a"), ("m2", "b")], new).unwrap());
+    assert!(!c.msetex(&[("m2", "x"), ("m3", "x")], new).unwrap());
+    assert_eq!(c.mget(&["m1", "m2", "m3"]).unwrap(), vec![some("a"), some("b"), None]);
+    assert!(is_near(c.pttl("m2").unwrap(), 60_000));
+
+    c.set("x", vec![0b1111_0000u8]).unwrap();
+    c.set("y", vec![0b1100_0000u8]).unwrap();
+    c.set("w", vec![0b1010_1000u8]).unwrap();
+    for (operation, bits) in [
+        (BitOperation::Diff, 0b0001_0000u8),
+        (BitOperation::Diff1, 0b0000_1000),
+        (BitOperation::AndOr, 0b1110_0000),
+        (BitOperation::One, 0b0001_1000),
+    ] {
+        assert_eq!(c.bitop(operation, "to", &["x", "y", "w"]).unwrap(), 1);
+        assert_eq!(c.get("to").unwrap(), Some(vec![bits]), "{operation:?}");
+    }
+    assert_eq!(c.bitrangeintarray("x", 0, -1, Unit::Bytes, false, None).unwrap(), vec![0, 1, 2, 3]);
+    assert_eq!(c.bitrangeintarray("x", 2, 7, Unit::Bits, true, Some(2)).unwrap(), vec![4, 5]);
+}
+
+fn hashes(c: &mut Client) {
+    let set_fields = |c: &mut Client, when, expiry| c.hsetex("h", when, expiry, &[("a", "1"), ("b", "2")]).unwrap();
+    assert!(!set_fields(c, WhenAll::Existing, Expiry::Never));
+    assert!(set_fields(c, WhenAll::New, Expiry::After(MINUTE)));
+    assert!(!set_fields(c, WhenAll::New, Expiry::Never));
+    let fields = ["a", "b", "none"];
+    let left = c.httl("h", &fields).unwrap();
+    assert!(is_near(left[0], 60) && left[2] == Ttl::NoKey);
+    assert_eq!(c.hpersist("h", &["b", "none"]).unwrap(), vec![1, -2]);
+    assert_eq!(c.hpersist("h", &["b"]).unwrap(), vec![-1]);
+    assert_eq!(c.httl("h", &["b"]).unwrap(), vec![Ttl::Never]);
+    assert!(set_fields(c, WhenAll::Existing, Expiry::Unchanged));
+
+    assert_eq!(c.hexpire("h", 50, Replace::Always, &fields).unwrap(), vec![1, 1, -2]);
+    assert_eq!(c.hexpire("h", 40, Replace::IfLater, &["a"]).unwrap(), vec![0]);
+    assert_eq!(c.hpexpire("h", 40_000, Replace::IfEarlier, &["a"]).unwrap(), vec![1]);
+    assert!(is_near(c.hpttl("h", &["a"]).unwrap()[0], 40_000));
+    let time = soon();
+    assert_eq!(c.hpexpireat("h", time, Replace::Always, &["a"]).unwrap(), vec![1]);
+    assert_eq!(c.hpexpiretime("h", &["a"]).unwrap(), vec![Ttl::Is(time as u64)]);
+    assert_eq!(c.hexpireat("h", time / 1000, Replace::Always, &["a"]).unwrap(), vec![1]);
+    assert_eq!(c.hexpiretime("h", &["a", "none"]).unwrap(), vec![Ttl::Is(time as u64 / 1000), Ttl::NoKey]);
+    assert_eq!(c.hexpire("h", 0, Replace::Always, &["b"]).unwrap(), vec![2]);
+
+    assert_eq!(c.hgetex("h", Expiry::Never, &["a", "none"]).unwrap(), vec![some("1"), None]);
+    assert_eq!(c.httl("h", &["a"]).unwrap(), vec![Ttl::Never]);
+    let (next, names) = c.hscan_novalues::<String, _>("h", 0, ScanOptions::default()).unwrap();
+    assert_eq!((next, names), (0, list(&["a"])));
+    assert_eq!(c.hgetdel("h", &["a", "none"]).unwrap(), vec![some("1"), None]);
+    // Its last field is gone.
+    assert_eq!(c.exists(&["h"]).unwrap(), 0);
+
+    c.himport_prepare("person", &["name", "age"]).unwrap();
+    c.himport_set("bob", "person", &["Bob", "30"]).unwrap();
+    let bob: BTreeMap<String, String> = c.hgetall("bob").unwrap();
+    assert_eq!((bob["name"].as_str(), bob["age"].as_str()), ("Bob", "30"));
+    assert!(c.himport_discard("person").unwrap());
+    assert!(!c.himport_discard("person").unwrap());
+    c.himport_prepare("person", &["name"]).unwrap();
+    assert_eq!(c.himport_discardall().unwrap(), 1);
+}
+
+fn lists(c: &mut Client) {
+    c.rpush("l", &[1, 2, 3, 4, 5, 6]).unwrap();
+    let (from, to) = (Side::Left, Side::Right);
+    let moved = c.lmovem("l", "to l", from, to, Amount::UpTo(2), Moving::OneByOne).unwrap();
+    assert_eq!(moved, Some(vec![1, 2]));
+    assert_eq!(c.lmovem::<i64, _, _>("l", "to l", from, to, Amount::Exactly(9), Moving::Together).unwrap(), None);
+    let moved = c.blmovem("l", "to l", from, Side::Left, 1.0, Amount::Exactly(2), Moving::Together).unwrap();
+    assert_eq!(moved, Some(vec![3, 4]));
+    assert_eq!(c.lrange::<i64, _>("to l", 0, -1).unwrap(), vec![3, 4, 1, 2]);
+    let none = c.blmovem::<i64, _, _>("none", "to l", from, to, 0.02, Amount::UpTo(1), Moving::Together).unwrap();
+    assert_eq!(none, None);
+}
+
+fn sets(c: &mut Client) {
+    let minute = Expiry::After(MINUTE);
+    assert!(c.saddex("t", WhenAll::Always, minute, &["a", "b"]).unwrap());
+    assert!(!c.saddex("t", WhenAll::New, minute, &["b", "c"]).unwrap());
+    assert!(!c.saddex("t", WhenAll::Existing, minute, &["b", "c"]).unwrap());
+    let left = c.sttl("t", &["a", "none"]).unwrap();
+    assert!(is_near(left[0], 60) && left[1] == Ttl::NoKey);
+    assert_eq!(c.spersist("t", &["b", "none"]).unwrap(), vec![1, -2]);
+    assert_eq!(c.spttl("t", &["b"]).unwrap(), vec![Ttl::Never]);
+    assert_eq!(c.sexpire("t", 50, Replace::IfNone, &["a", "b"]).unwrap(), vec![0, 1]);
+    assert_eq!(c.spexpire("t", 40_000, Replace::Always, &["a"]).unwrap(), vec![1]);
+    let time = soon();
+    assert_eq!(c.spexpireat("t", time, Replace::Always, &["a"]).unwrap(), vec![1]);
+    assert_eq!(c.spexpiretime("t", &["a"]).unwrap(), vec![Ttl::Is(time as u64)]);
+    assert_eq!(c.sexpireat("t", time / 1000, Replace::Always, &["a"]).unwrap(), vec![1]);
+    assert_eq!(c.sexpiretime("t", &["a"]).unwrap(), vec![Ttl::Is(time as u64 / 1000)]);
+
+    c.sadd("u", &["b", "c", "d"]).unwrap();
+    assert_eq!(c.sdiffcard(&["u", "t"], 0).unwrap(), 2);
+    assert_eq!(c.sdiffcard(&["u", "t"], 1).unwrap(), 1);
+    assert_eq!(c.sunioncard(&["u", "t"], 0, false).unwrap(), 4);
+    assert_eq!(c.sunioncard(&["u", "t"], 3, false).unwrap(), 3);
+    assert_eq!(c.sunioncard(&["u", "t"], 0, true).unwrap(), 4);
+}
+
+fn sorted_sets(c: &mut Client) {
+    let row = |items: &[(&str, f64)]| items.iter().map(|(name, score)| (name.to_string(), *score)).collect::<Vec<_>>();
+    c.zadd("z", &[(1.0, "a"), (2.0, "b"), (3.0, "c"), (4.0, "d"), (5.5, "e")]).unwrap();
+    assert_eq!(c.zrank_withscore("z", "b").unwrap(), Some((1, 2.0)));
+    assert_eq!(c.zrevrank_withscore("z", "e").unwrap(), Some((0, 5.5)));
+    assert_eq!(c.zrank_withscore("z", "none").unwrap(), None);
+    let moved = c.zmove("z", "z2", Taken::From(End::Highest), None).unwrap();
+    assert_eq!(moved, Some(row(&[("e", 5.5)])));
+    let moved = c.zmove("z", "z2", Taken::ByScore(2.0, 3.0), Some(5)).unwrap();
+    assert_eq!(moved, Some(row(&[("b", 2.0), ("c", 3.0)])));
+    assert_eq!(c.zmove::<String, _, _>("none", "z2", Taken::From(End::Lowest), None).unwrap(), None);
+    let moved = c.bzmove("z", "z2", End::Lowest, 1.0, 1).unwrap();
+    assert_eq!(moved, Some(row(&[("a", 1.0)])));
+    assert_eq!(c.bzmove::<String, _, _>("none", "z2", End::Lowest, 0.02, 1).unwrap(), None);
+    assert_eq!(c.zmovemember::<String, _, _, _>("z2", "z", When::Existing, &["a"]).unwrap(), row(&[]));
+    assert_eq!(c.zmovemember("z2", "z", When::New, &["a", "none"]).unwrap(), row(&[("a", 1.0)]));
+    let counted = CombineOptions { aggregate: Aggregate::Count, ..Default::default() };
+    c.zadd("z3", &[(9.0, "a")]).unwrap();
+    assert_eq!(c.zunion_withscores(&["z", "z3"], counted).unwrap(),
+        row(&[("d", 1.0), ("a", 2.0)]));
+}
+
+fn vectors(c: &mut Client) {
+    let plain = VaddOptions::default;
+    let red = VaddOptions { attributes: some(r#"{"color":"red"}"#), ..plain() };
+    assert!(c.vadd("v", &[1.0, 0.0], "east", red).unwrap());
+    assert!(!c.vadd("v", &[1.0, 0.0], "east", plain()).unwrap());
+    let tuned = VaddOptions { is_threaded: true, effort: Some(100), ..plain() };
+    assert!(c.vadd("v", &[0.0, 1.0], "north", tuned).unwrap());
+    assert!(c.vadd("v", &[-1.0, 0.0], "west", plain()).unwrap());
+    let exact = VaddOptions { quantization: Quantization::None, links: Some(8), ..plain() };
+    assert!(c.vadd("exact", &[3.0, 4.0], "a", exact).unwrap());
+    let binary = VaddOptions { quantization: Quantization::Binary, ..plain() };
+    assert!(c.vadd("bits", &[3.0, -4.0], "a", binary).unwrap());
+    let bytes = VaddOptions { quantization: Quantization::Int8, ..plain() };
+    assert!(c.vadd_reduce("short", 1, &[3.0, 4.0], "a", bytes).unwrap());
+
+    assert_eq!((c.vcard("v").unwrap(), c.vdim("v").unwrap(), c.vdim("short").unwrap()), (3, 2, 1));
+    let vector = c.vemb("exact", "a").unwrap().unwrap();
+    assert!((vector[0] - 3.0).abs() < 1e-5 && (vector[1] - 4.0).abs() < 1e-5);
+    assert_eq!(c.vemb("v", "none").unwrap(), None);
+    let raw = c.vemb_raw("exact", "a").unwrap().unwrap();
+    assert_eq!((raw.quantization.as_str(), raw.bytes.len(), raw.range), ("f32", 8, None));
+    assert!((raw.norm - 5.0).abs() < 1e-5);
+    assert!(c.vemb_raw("v", "east").unwrap().unwrap().range.is_some());
+
+    assert_eq!(c.vgetattr("v", "east").unwrap(), some(r#"{"color":"red"}"#));
+    assert!(c.vsetattr("v", "north", r#"{"color":"blue"}"#).unwrap());
+    assert_eq!(c.vgetattr("v", "west").unwrap(), None);
+    assert!(c.vinfo("v").unwrap().unwrap().contains_key("quant-type"));
+    assert!(c.vinfo("none").unwrap().is_none());
+    assert!(c.vismember("v", "east").unwrap() && !c.vismember("v", "none").unwrap());
+    let links: Vec<Vec<String>> = c.vlinks("v", "east").unwrap().unwrap();
+    assert_eq!(links.into_iter().flatten().collect::<BTreeSet<_>>(), set(&["north", "west"]));
+    let links = c.vlinks_withscores::<String, _, _>("v", "east").unwrap().unwrap();
+    assert!(links.iter().flatten().any(|(name, score)| name == "west" && *score < 0.01));
+    assert!(c.vrandmember::<String, _>("v").unwrap().is_some());
+    assert_eq!(c.vrandmember::<String, _>("none").unwrap(), None);
+    assert_eq!(c.vrandmember_count::<String, _>("v", 5).unwrap().len(), 3);
+    assert_eq!(c.vrange::<String, _, _, _>("v", "[n", "+", Some(1)).unwrap(), list(&["north"]));
+
+    let east = || Like::Element(b"east".to_vec());
+    let found: Vec<String> = c.vsim("v", Like::Vector(vec![1.0, 0.1]), VsimOptions::default()).unwrap();
+    assert_eq!(found, list(&["east", "north", "west"]));
+    let near = VsimOptions { count: Some(2), farthest: Some(0.6), effort: Some(50), ..Default::default() };
+    let found = c.vsim_withscores::<String, _>("v", east(), near).unwrap();
+    assert_eq!(found.len(), 2);
+    assert!((found[0].1 - 1.0).abs() < 0.01 && (found[1].1 - 0.5).abs() < 0.01);
+    let blue = VsimOptions {
+        filter: some(".color == \"blue\""),
+        filter_effort: Some(10),
+        is_exact: true,
+        is_unthreaded: true,
+        ..Default::default()
+    };
+    let found = c.vsim_withattribs("v", east(), blue).unwrap();
+    assert_eq!((found.len(), found[0].element.as_slice()), (1, b"north".as_slice()));
+    assert_eq!(found[0].attributes, some(r#"{"color":"blue"}"#));
+    let all = c.vsim_withattribs("v", east(), VsimOptions::default()).unwrap();
+    assert_eq!((all.len(), all[2].attributes.clone()), (3, None));
+    assert!(c.vrem("v", "west").unwrap() && !c.vrem("v", "west").unwrap());
+}
+
+fn arrays(c: &mut Client) {
+    assert_eq!(c.arset("a", 0, &["x", "y", "z"]).unwrap(), 3);
+    assert_eq!(c.armset("a", &[(10, "q"), (0, "x2")]).unwrap(), 1);
+    assert_eq!((c.arcount("a").unwrap(), c.arlen("a").unwrap()), (4, 11));
+    assert_eq!(c.arget("a", 0).unwrap(), some("x2"));
+    assert_eq!(c.arget::<String, _>("a", 5).unwrap(), None);
+    assert_eq!(c.argetrange("a", 1, 3).unwrap(), vec![some("y"), some("z"), None]);
+    assert_eq!(c.armget("a", &[10, 11]).unwrap(), vec![some("q"), None]);
+    let test = |text: &str| ArrayTest::Is(text.as_bytes().to_vec());
+    assert_eq!(c.argrep("a", "-", "+", &[test("y"), test("q")], ArgrepOptions::default()).unwrap(), vec![1, 10]);
+    let strict = ArgrepOptions { needs_all: true, ignores_case: true, limit: Some(1) };
+    let tests = [
+        ArrayTest::Has(b"X".to_vec()),
+        ArrayTest::Glob(b"x?".to_vec()),
+        ArrayTest::Regex(b"^x[0-9]$".to_vec()),
+    ];
+    let found = c.argrep_withvalues("a", 0, 5, &tests, strict).unwrap();
+    assert_eq!(found, vec![(0, "x2".to_string())]);
+    assert_eq!(c.arscan("a", 1, 100, Some(2)).unwrap(), vec![(1, "y".to_string()), (2, "z".to_string())]);
+    assert_eq!(c.arinfo("a").unwrap()["count"], Value::Integer(4));
+    assert!(c.arinfo_full("a").unwrap().contains_key("dense-slices"));
+    assert_eq!(c.ardel("a", &[0, 5]).unwrap(), 1);
+    assert_eq!(c.ardelrange("a", &[(1, 2), (10, 20)]).unwrap(), 3);
+
+    assert_eq!(c.arnext("b").unwrap(), Some(0));
+    assert_eq!(c.arinsert("b", &["m", "n"]).unwrap(), 1);
+    assert_eq!(c.arnext("b").unwrap(), Some(2));
+    assert_eq!(c.arlastitems("b", 2, false).unwrap(), vec![some("m"), some("n")]);
+    assert_eq!(c.arlastitems("b", 1, true).unwrap(), vec![some("n")]);
+    assert!(c.arseek("b", 7).unwrap() && !c.arseek("none", 7).unwrap());
+    assert_eq!(c.arinsert("b", &["o"]).unwrap(), 7);
+    assert_eq!(c.arring("ring", 3, &["1", "2", "3", "4"]).unwrap(), 0);
+    assert_eq!(c.argetrange("ring", 0, 2).unwrap(), vec![Some(4), Some(2), Some(3)]);
+
+    c.arset("n", 0, &[6, 3, 5]).unwrap();
+    for (operation, number) in [
+        (ArrayOperation::Sum, 14),
+        (ArrayOperation::Lowest, 3),
+        (ArrayOperation::Highest, 6),
+        (ArrayOperation::And, 0),
+        (ArrayOperation::Or, 7),
+        (ArrayOperation::Xor, 0),
+        (ArrayOperation::CountOf(b"3".to_vec()), 1),
+        (ArrayOperation::Used, 3),
+    ] {
+        assert_eq!(c.arop("n", 0, 9, operation.clone()).unwrap(), Some(number), "{operation:?}");
+    }
+    assert_eq!(c.arop::<i64, _>("n", 50, 60, ArrayOperation::Sum).unwrap(), None);
+
+    // The highest place of all.
+    let top = u64::MAX - 1;
+    c.arset("high", top, &["end"]).unwrap();
+    assert_eq!(c.arlen("high").unwrap(), u64::MAX);
+    assert_eq!(c.arscan("high", top - 1, top, None).unwrap(), vec![(top, "end".to_string())]);
+    c.arseek("high", u64::MAX).unwrap();
+    assert_eq!(c.arnext("high").unwrap(), None);
+}
+
+fn streams(c: &mut Client) {
+    for id in ["1-1", "1-2", "1-3", "1-4", "1-5"] {
+        c.xadd("x", id, &[("f", "v")]).unwrap();
+    }
+    c.xgroup_create_entriesread("x", "g", "0", false, 0).unwrap();
+    c.xgroup_setid_entriesread("x", "g", "0", 0).unwrap();
+    let three = ReadOptions { count: Some(3), ..Default::default() };
+    let read: Vec<(String, Vec<Entry>)> = c.xreadgroup("g", "one", &[("x", ">")], three).unwrap();
+    assert_eq!(read[0].1.len(), 3);
+    assert_eq!(c.xackdel("x", "g", References::Keep, &["1-1", "9-9"]).unwrap(), vec![1, -1]);
+    assert_eq!(c.xnack("x", "g", Refusal::Fail, &["1-2"], None, false).unwrap(), 1);
+    assert_eq!(c.xnack("x", "g", Refusal::Silent, &["1-3"], Some(4), true).unwrap(), 1);
+    let options = ReadOptions { count: Some(5), ..Default::default() };
+    let read = c.xreadgroup_claim::<String, _, _, _>("g", "two", 0, &["x"], options).unwrap();
+    let entries = &read[0].1;
+    assert_eq!(entries.iter().map(|entry| entry.id.as_str()).collect::<Vec<_>>(), vec!["1-2", "1-3", "1-4", "1-5"]);
+    assert_eq!((entries[1].deliveries, entries[2].deliveries, entries[2].idle), (4, 0, 0));
+    assert_eq!(c.xnack("x", "g", Refusal::Fatal, &["1-4"], None, false).unwrap(), 1);
+    assert_eq!(c.xdelex("x", References::Acknowledged, &["1-2"]).unwrap(), vec![2]);
+    assert_eq!(c.xdelex("x", References::Delete, &["1-2", "9-9"]).unwrap(), vec![1, -1]);
+
+    c.xcfgset("x", Some(100), Some(10)).unwrap();
+    let once = |once| XaddOptions { once: Some(once), ..Default::default() };
+    let by_id = || once(Once::ById(b"me".to_vec(), b"7".to_vec()));
+    let first = c.xadd_with("x", "*", &[("f", "1")], by_id()).unwrap();
+    assert_eq!(c.xadd_with("x", "*", &[("f", "2")], by_id()).unwrap(), first);
+    let by_content = || once(Once::ByContent(b"me".to_vec()));
+    let first = c.xadd_with("x", "*", &[("f", "3")], by_content()).unwrap();
+    assert_eq!(c.xadd_with("x", "*", &[("f", "3")], by_content()).unwrap(), first);
+    let trimmed = XaddOptions {
+        trim: Some(Trim::AboutLength(100)),
+        limit: Some(10),
+        references: References::Delete,
+        ..Default::default()
+    };
+    assert!(c.xadd_with("x", "*", &[("f", "4")], trimmed).unwrap().is_some());
+    assert_eq!(c.xtrim_with("x", Trim::AboutLength(100), Some(10), References::Keep).unwrap(), 0);
+    let few = ReadOptions { total_count: Some(2), total_bytes: Some(100_000), ..Default::default() };
+    let read: Vec<(String, Vec<Entry>)> = c.xread(&[("x", "0")], few).unwrap();
+    assert_eq!(read[0].1.len(), 2);
+
+    let past = XsetidOptions { entries_added: Some(99), last_deleted: some("1-2") };
+    c.xsetid_with("x", "9999999999999-0", past).unwrap();
+    assert_eq!(c.xinfo_stream("x").unwrap()["entries-added"], Value::Integer(99));
+    let forced = ClaimOptions { is_forced: true, last: some("1-5"), ..Default::default() };
+    assert_eq!(c.xclaim("x", "g", "three", 0, &["1-5"], forced).unwrap().len(), 1);
+}
+
+fn keys(c: &mut Client) {
+    c.set("kept", "1").unwrap();
+    assert_eq!(c.bless_set("kept").unwrap(), 1);
+    assert_eq!(c.bless_get("kept").unwrap(), list(&["NO-EVICT"]));
+    let mut cursor = 0;
+    let mut found: Vec<String> = Vec::new();
+    loop {
+        let (next, some) = c.bless_scan(cursor, Some(100)).unwrap();
+        found.extend(some);
+        cursor = next;
+        if cursor == 0 {
+            break;
+        }
+    }
+    assert_eq!(found, list(&["kept"]));
+    assert_eq!(c.bless_clear("kept").unwrap(), 1);
+    assert_eq!(c.waitaof(0, 0, 10).unwrap(), (0, 0));
+}
+
+fn server(c: &mut Client) {
+    c.client_no_touch(true).unwrap();
+    c.client_no_touch(false).unwrap();
+    c.client_setinfo("lib-ver", "1.2").unwrap();
+    let me = c.client_info().unwrap();
+    assert_eq!((me.get("lib-name"), me.get("lib-ver")), (Some("redis-rattle"), Some("1.2")));
+    assert_eq!(c.client_kill(KillOptions { older_than: Some(100_000), ..Default::default() }).unwrap(), 0);
+
+    assert!(c.hotkeys_get().unwrap().is_none());
+    let both = HotkeysOptions {
+        counts_time: true,
+        counts_bytes: true,
+        count: Some(5),
+        duration: Some(100),
+        sample: Some(1),
+        slots: Vec::new(),
+    };
+    c.hotkeys_start(both).unwrap();
+    c.set("hot", "1").unwrap();
+    c.hotkeys_stop().unwrap();
+    assert!(c.hotkeys_get().unwrap().unwrap()[0].contains_key("by-cpu-time-us"));
+    c.hotkeys_reset().unwrap();
+
+    assert_eq!(c.backup_status().unwrap()["state"], Value::Bytes(b"idle".to_vec()));
+    c.backup_start().unwrap();
+    for _ in 0..200 {
+        if c.backup_status().unwrap()["state"] != Value::Bytes(b"snapshotting".to_vec()) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    c.backup_seal().unwrap();
+    assert!(!c.backup_list().unwrap().is_empty());
+    c.backup_cleanup().unwrap();
+    assert!(is_error(c.backup_abort()));
+}
+
+fn json(c: &mut Client) {
+    c.json_set("j", "$", r#"{"n":1,"l":[1,2,3],"s":"hi","t":true,"o":{"x":1}}"#).unwrap();
+    assert!(!c.json_set_with("j", "$.n", 2, When::New).unwrap());
+    assert!(c.json_set_with("j", "$.n", 2, When::Existing).unwrap());
+    assert_eq!(c.json_get("j", &["$.n"]).unwrap(), some("[2]"));
+    // Its members come in any order.
+    let two: String = c.json_get("j", &["$.n", "$.s"]).unwrap().unwrap();
+    assert!(two.len() == 24 && two.contains(r#""$.n":[2]"#) && two.contains(r#""$.s":["hi"]"#), "{two}");
+    assert_eq!(c.json_get::<String, _>("none", &[]).unwrap(), None);
+    let layout = JsonLayout { indent: "  ".to_string(), newline: "\n".to_string(), space: " ".to_string() };
+    assert_eq!(c.json_get_with("j", &[".o"], layout).unwrap(), some("{\n  \"x\": 1\n}"));
+    c.json_mset(&[("j2", "$", "[]"), ("j3", "$", "7")]).unwrap();
+    assert_eq!(c.json_mget(&["j2", "none", "j3"], "$").unwrap(), vec![some("[[]]"), None, some("[7]")]);
+    c.json_merge("j", "$", r#"{"z":5,"t":null}"#).unwrap();
+    assert_eq!(c.json_type("j", "$.t").unwrap().0, list(&[]));
+    assert_eq!(c.json_type("j", "$").unwrap().0, list(&["object"]));
+    assert_eq!(c.json_type("j", ".n").unwrap().0, list(&["integer"]));
+    assert_eq!(c.json_type("none", "$").unwrap().0, list(&[]));
+
+    assert_eq!(c.json_arrappend::<Vec<Option<i64>>, _, _>("j", "$.l", &["4", "5"]).unwrap(), vec![Some(5)]);
+    assert_eq!(c.json_arrappend::<i64, _, _>("j", ".l", &["6"]).unwrap(), 6);
+    assert_eq!(c.json_arrappend::<Vec<Option<i64>>, _, _>("j", "$.n", &["4"]).unwrap(), vec![None]);
+    assert_eq!(c.json_arrindex::<Vec<i64>, _, _>("j", "$.l", 3).unwrap(), vec![2]);
+    assert_eq!(c.json_arrindex_range::<Vec<i64>, _, _>("j", "$.l", 3, 0, 2).unwrap(), vec![-1]);
+    assert_eq!(c.json_arrinsert::<Vec<i64>, _, _>("j", "$.l", 0, &[0]).unwrap(), vec![7]);
+    assert_eq!(c.json_arrlen::<Vec<i64>, _>("j", "$.l").unwrap(), vec![7]);
+    assert_eq!(c.json_arrpop::<Vec<i64>, _>("j", "$.l", -1).unwrap(), vec![6]);
+    assert_eq!(c.json_arrtrim::<Vec<i64>, _>("j", "$.l", 1, 2).unwrap(), vec![2]);
+    assert_eq!(c.json_get("j", &["$.l"]).unwrap(), some("[[1,2]]"));
+
+    assert_eq!(c.json_numincrby("j", "$.n", 3.0).unwrap().0, vec![Some(5.0)]);
+    assert_eq!(c.json_nummultby("j", "$.n", 1.5).unwrap().0, vec![Some(7.5)]);
+    assert_eq!(c.json_numpowby("j", "$.n", 2.0).unwrap().0, vec![Some(56.25)]);
+    assert_eq!(c.json_numincrby("j", "$.*", 0.0).unwrap().0.iter().filter(|number| number.is_none()).count(), 3);
+    assert_eq!(c.json_numincrby("j", ".n", 1.0).unwrap().0, vec![Some(57.25)]);
+    assert_eq!(c.json_strappend::<Vec<i64>, _, _>("j", "$.s", r#""!""#).unwrap(), vec![3]);
+    assert_eq!(c.json_strlen::<Vec<i64>, _>("j", "$.s").unwrap(), vec![3]);
+    c.json_set("j", "$.b", "true").unwrap();
+    assert_eq!(c.json_toggle::<Vec<bool>, _>("j", "$.b").unwrap(), vec![false]);
+    assert_eq!(c.json_objkeys::<Vec<Vec<String>>, _>("j", "$.o").unwrap(), vec![list(&["x"])]);
+    assert_eq!(c.json_objlen::<Vec<i64>, _>("j", "$.o").unwrap(), vec![1]);
+    assert!(matches!(c.json_resp("j", "$.l").unwrap(), Value::Array(_)));
+    assert!(c.json_debug_memory::<Vec<i64>, _>("j", "$").unwrap()[0] > 0);
+    assert_eq!(c.json_clear("j", "$.l").unwrap(), 1);
+    assert_eq!(c.json_del("j", "$.l").unwrap(), 1);
+    assert_eq!(c.json_forget("j", "$.l").unwrap(), 0);
+}
+
+fn filters(c: &mut Client) {
+    c.bf_reserve("bf", 0.01, 100, Some(2), false).unwrap();
+    assert!(c.bf_add("bf", "x").unwrap() && !c.bf_add("bf", "x").unwrap());
+    assert_eq!(c.bf_madd("bf", &["x", "y"]).unwrap(), vec![false, true]);
+    assert!(c.bf_exists("bf", "y").unwrap());
+    assert_eq!(c.bf_mexists("bf", &["y", "none"]).unwrap(), vec![true, false]);
+    assert_eq!(c.bf_card("bf").unwrap(), 2);
+    assert_eq!(c.bf_info("bf").unwrap()["Capacity"], Value::Integer(100));
+    let small = BloomOptions { capacity: Some(1), error: Some(0.01), is_fixed: true, ..Default::default() };
+    // What didn't fit is an error of its own in Redis's list.
+    assert!(is_error(c.bf_insert("full", small, &["a", "b", "c"])));
+    let absent = BloomOptions { only_existing: true, ..Default::default() };
+    assert!(is_error(c.bf_insert("none", absent, &["a"])));
+    let mut place = 0;
+    loop {
+        let (next, chunk) = c.bf_scandump("bf", place).unwrap();
+        if next == 0 {
+            break;
+        }
+        c.bf_loadchunk("bf copy", next, &chunk).unwrap();
+        place = next;
+    }
+    assert_eq!(c.bf_mexists("bf copy", &["x", "none"]).unwrap(), vec![true, false]);
+
+    let options = CuckooOptions { bucket_size: Some(2), most_moves: Some(20), expansion: Some(1) };
+    c.cf_reserve("cf", 100, options).unwrap();
+    assert!(c.cf_add("cf", "x").unwrap() && !c.cf_addnx("cf", "x").unwrap());
+    assert_eq!(c.cf_insert("cf", Some(100), false, &["x", "y"]).unwrap(), vec![true, true]);
+    assert_eq!(c.cf_insertnx("cf", None, true, &["x", "z"]).unwrap(), vec![0, 1]);
+    assert_eq!(c.cf_count("cf", "x").unwrap(), 2);
+    assert!(c.cf_exists("cf", "z").unwrap());
+    assert_eq!(c.cf_mexists("cf", &["z", "none"]).unwrap(), vec![true, false]);
+    assert!(c.cf_del("cf", "z").unwrap() && !c.cf_del("cf", "z").unwrap());
+    assert_eq!(c.cf_info("cf").unwrap()["Bucket size"], Value::Integer(2));
+    c.cf_compact("cf").unwrap();
+    let mut place = 0;
+    while let (next, Some(chunk)) = c.cf_scandump("cf", place).unwrap() {
+        if next == 0 {
+            break;
+        }
+        c.cf_loadchunk("cf copy", next, &chunk).unwrap();
+        place = next;
+    }
+    assert_eq!(c.cf_count("cf copy", "x").unwrap(), 2);
+}
+
+fn sketches(c: &mut Client) {
+    c.cms_initbydim("cms", 100, 5).unwrap();
+    c.cms_initbydim("cms sum", 100, 5).unwrap();
+    c.cms_initbyprob("cms 2", 0.01, 0.01).unwrap();
+    assert_eq!(c.cms_incrby("cms", &[("a", 5), ("b", 3)]).unwrap(), vec![5, 3]);
+    c.cms_merge("cms sum", &[("cms", 2)]).unwrap();
+    assert_eq!(c.cms_query("cms sum", &["a", "none"]).unwrap(), vec![10, 0]);
+    assert_eq!(c.cms_info("cms").unwrap()["width"], Value::Integer(100));
+
+    c.topk_reserve("top 1", 1).unwrap();
+    c.topk_reserve_with("top", 2, 50, 5, 0.9).unwrap();
+    assert_eq!(c.topk_add::<String, _, _>("top", &["a", "b"]).unwrap(), vec![None, None]);
+    assert_eq!(c.topk_incrby("top", &[("a", 5), ("c", 9)]).unwrap(), vec![None, some("b")]);
+    assert_eq!(c.topk_query("top", &["a", "b"]).unwrap(), vec![true, false]);
+    assert_eq!(c.topk_list::<String, _>("top").unwrap(), list(&["c", "a"]));
+    assert_eq!(c.topk_list_withcount("top").unwrap(), vec![("c".to_string(), 9), ("a".to_string(), 6)]);
+    assert_eq!(c.topk_count("top", &["c"]).unwrap(), vec![9]);
+    assert_eq!(c.topk_info("top").unwrap()["k"], Value::Integer(2));
+}
+
+fn digests(c: &mut Client) {
+    c.tdigest_create("td", Some(100)).unwrap();
+    assert!(c.tdigest_max("td").unwrap().is_nan());
+    c.tdigest_add("td", &[1.0, 2.0, 3.0, 4.0, 5.5]).unwrap();
+    assert_eq!((c.tdigest_min("td").unwrap(), c.tdigest_max("td").unwrap()), (1.0, 5.5));
+    assert_eq!(c.tdigest_byrank("td", &[0, 9]).unwrap(), vec![1.0, f64::INFINITY]);
+    assert_eq!(c.tdigest_byrevrank("td", &[0, 9]).unwrap(), vec![5.5, f64::NEG_INFINITY]);
+    assert_eq!(c.tdigest_cdf("td", &[3.0]).unwrap(), vec![0.5]);
+    assert_eq!(c.tdigest_quantile("td", &[0.0, 0.5]).unwrap(), vec![1.0, 3.0]);
+    assert_eq!(c.tdigest_rank("td", &[0.0, 3.0]).unwrap(), vec![-1, 2]);
+    assert_eq!(c.tdigest_revrank("td", &[3.0]).unwrap(), vec![2]);
+    assert_eq!(c.tdigest_trimmed_mean("td", 0.2, 0.8).unwrap(), 3.0);
+    c.tdigest_merge("td sum", &["td", "td"], Some(50), true).unwrap();
+    assert_eq!(c.tdigest_info("td sum").unwrap()["Observations"], Value::Integer(10));
+    c.tdigest_reset("td").unwrap();
+    assert_eq!(c.tdigest_info("td").unwrap()["Observations"], Value::Integer(0));
+}
+
+fn time_series(c: &mut Client) {
+    let labels = |room: &str| vec![("room".to_string(), room.to_string()), ("kind".to_string(), "heat".to_string())];
+    let in_room = |room: &str| SeriesOptions { labels: labels(room), ..Default::default() };
+    c.ts_create("ts a", in_room("a")).unwrap();
+    let options = SeriesOptions {
+        retention: Some(0),
+        is_uncompressed: true,
+        chunk_size: Some(128),
+        duplicates: Some(Duplicates::KeepLast),
+        ignore: Some((0, 0.0)),
+        ..in_room("b")
+    };
+    c.ts_create("ts b", options).unwrap();
+    c.ts_alter("ts a", SeriesOptions { duplicates: Some(Duplicates::Refuse), ..in_room("a") }).unwrap();
+    c.ts_create("ts mean", SeriesOptions::default()).unwrap();
+    c.ts_createrule("ts a", "ts mean", Buckets::new("avg", 10)).unwrap();
+
+    let plain = SeriesOptions::default;
+    assert_eq!(c.ts_add("ts a", 1, 1.5, plain()).unwrap(), 1);
+    assert!(is_error(c.ts_add("ts a", 1, 9.0, plain())));
+    let highest = SeriesOptions { on_duplicate: Some(Duplicates::KeepHighest), ..plain() };
+    assert_eq!(c.ts_add("ts a", 1, 0.5, highest).unwrap(), 1);
+    let added = c.ts_madd(&[("ts a", 5, 2.5), ("ts a", 1, 7.0), ("ts a", 20, 3.0), ("ts b", 1, 4.0)]).unwrap();
+    assert!(matches!(added.as_slice(), [Ok(5), Err(Error::Redis(_)), Ok(20), Ok(1)]));
+    assert_eq!(c.ts_incrby("ts b", 5.0, Some(30), plain()).unwrap(), 30);
+    assert_eq!(c.ts_decrby("ts b", 1.0, Some(31), plain()).unwrap(), 31);
+    assert_eq!(c.ts_get("ts b", false).unwrap(), vec![(31, 8.0)]);
+    assert_eq!(c.ts_get("ts mean", true).unwrap(), vec![(20, 3.0)]);
+    assert_eq!(c.ts_get("ts mean", false).unwrap(), vec![(0, 2.0)]);
+
+    let all = SampleOptions::default;
+    let row: Vec<(i64, f64)> = c.ts_range("ts a", "-", "+", all()).unwrap();
+    assert_eq!(row, vec![(1, 1.5), (5, 2.5), (20, 3.0)]);
+    let some = SampleOptions { times: vec![1, 5], between: Some((2.0, 9.0)), count: Some(5), ..all() };
+    assert_eq!(c.ts_range::<(i64, f64), _, _, _>("ts a", 0, 99, some).unwrap(), vec![(5, 2.5)]);
+    let both = Buckets {
+        ways: list(&["min", "max"]),
+        length: 10,
+        align: some_text("0"),
+        time: some_text("~"),
+        with_empty: true,
+    };
+    let both = SampleOptions { buckets: Some(both), ..all() };
+    let row: Vec<(i64, f64, f64)> = c.ts_range("ts a", "-", "+", both).unwrap();
+    assert_eq!((row[0], row[2]), ((5, 1.5, 2.5), (25, 3.0, 3.0)));
+    assert!(row[1].1.is_nan());
+    let mean = SampleOptions { buckets: Some(Buckets::new("avg", 10)), ..all() };
+    let row: Vec<(i64, f64)> = c.ts_revrange("ts a", "-", "+", mean.clone()).unwrap();
+    assert_eq!(row, vec![(20, 3.0), (0, 2.0)]);
+    assert_eq!(c.ts_read("ts a", 5, None, Some(1)).unwrap(), vec![(5, 2.5)]);
+    assert_eq!(c.ts_read("ts a", 99, Some((20, 1)), None).unwrap(), vec![]);
+
+    let heat = ["kind=heat"];
+    let last = c.ts_mget(&heat, Labels::None, false).unwrap();
+    assert_eq!(last.len(), 2);
+    assert!(last[0].labels.is_empty());
+    let last = c.ts_mget(&heat, Labels::Of(list(&["room", "none"])), true).unwrap();
+    let b = last.iter().find(|series| series.name == "ts b").unwrap();
+    assert_eq!(b.samples, vec![Sample { time: 31, values: vec![8.0] }]);
+    assert_eq!((b.labels["room"].clone(), b.labels["none"].clone()), (some_text("b"), None));
+    let rows = c.ts_mrange("-", "+", &["room=a"], Labels::All, all()).unwrap();
+    assert_eq!((rows.len(), rows[0].samples.len(), rows[0].labels.len()), (1, 3, 2));
+    let rows = c.ts_mrevrange("-", "+", &["room=a"], Labels::None, mean).unwrap();
+    assert_eq!(rows[0].samples[0], Sample { time: 20, values: vec![3.0] });
+    let rows = c.ts_mrange_groupby("-", "+", &heat, "kind", "max", all()).unwrap();
+    assert_eq!((rows.len(), rows[0].name.as_str(), rows[0].samples[0].values[0]), (1, "kind=heat", 4.0));
+    let one = SampleOptions { count: Some(1), ..all() };
+    let rows = c.ts_mrevrange_groupby("-", "+", &heat, "kind", "min", one.clone()).unwrap();
+    assert_eq!(rows[0].samples.len(), 1);
+
+    let rows = c.ts_nrange(&["ts a", "ts b"], "-", "+", SampleOptions { count: Some(2), ..all() }).unwrap();
+    assert_eq!((rows.len(), rows[0].clone()), (2, (1, vec![1.5, 4.0])));
+    assert!(rows[1].1[1].is_nan());
+    assert_eq!(c.ts_nrevrange(&["ts a", "ts b"], "-", "+", one).unwrap()[0].0, 31);
+    assert_eq!(c.ts_queryindex(&heat).unwrap(), set(&["ts a", "ts b"]));
+    assert_eq!(c.ts_querylabels(None, &heat).unwrap(), set(&["kind", "room"]));
+    assert_eq!(c.ts_querylabels::<&str>(Some("room"), &[]).unwrap(), set(&["a", "b"]));
+    assert_eq!(c.ts_info("ts a").unwrap()["totalSamples"], Value::Integer(3));
+    c.ts_deleterule("ts a", "ts mean").unwrap();
+    assert_eq!(c.ts_del("ts a", 1, 5).unwrap(), 2);
+}
+
+fn some_text(text: &str) -> Option<String> {
+    some(text)
+}
+
+fn searches(c: &mut Client) {
+    let east = vec![0, 0, 128, 63, 0, 0, 0, 0u8];
+    let north = vec![0, 0, 0, 0, 0, 0, 128, 63u8];
+    let bytes = |text: &str| text.as_bytes().to_vec();
+    let documents = [("doc:1", "hello world", "a", "1", &east), ("doc:2", "hello redis", "b", "2", &north)];
+    for (key, title, tag, n, v) in documents {
+        c.hset(key, &[("title", bytes(title)), ("tag", bytes(tag)), ("n", bytes(n)), ("v", v.clone())]).unwrap();
+    }
+    let setting = |name: &str, value: &str| (name.to_string(), value.to_string());
+    let vector = vec![setting("TYPE", "FLOAT32"), setting("DIM", "2"), setting("DISTANCE_METRIC", "L2")];
+    let fields = [
+        Field {
+            is_sortable: true,
+            indexes_missing: true,
+            ..Field::new("title", FieldKind::Text(list(&["WEIGHT", "2"])))
+        },
+        Field { indexes_empty: true, ..Field::new("tag", FieldKind::Tag(list(&["CASESENSITIVE"]))) },
+        Field { alias: some("number"), is_sortable: true, ..Field::new("n", FieldKind::Numeric) },
+        Field::new("v", FieldKind::Vector("FLAT".to_string(), vector)),
+        Field::new("where", FieldKind::Geo),
+        Field { is_unindexed: true, is_sortable: true, ..Field::new("shape", FieldKind::Numeric) },
+        Field::new("area", FieldKind::GeoShape),
+    ];
+    let index = IndexOptions {
+        prefixes: list(&["doc:"]),
+        filter: some("@number>0"),
+        language: some("english"),
+        score: Some(1.0),
+        stopwords: Some(list(&["the"])),
+        ..Default::default()
+    };
+    c.ft_create("i", index, &fields).unwrap();
+    c.ft_alter("i", false, &[Field::new("body", FieldKind::Text(Vec::new()))]).unwrap();
+    assert!(c.ft_list().unwrap().contains("i"));
+    for _ in 0..200 {
+        if c.ft_search("i", "hello", SearchOptions::default()).unwrap().total == 2 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let by_number = SearchOptions { sort_by: Some(("number".to_string(), Order::Descending)), ..Default::default() };
+    let found = c.ft_search("i", "hello", by_number.clone()).unwrap();
+    assert_eq!((found.total, found.documents.len()), (2, 2));
+    assert_eq!(found.documents[0].key, b"doc:2");
+    assert_eq!(found.documents[0].fields["title"], b"hello redis");
+    let one = SearchOptions {
+        limit: Some((0, 1)),
+        explains: true,
+        gives: list(&["tag"]),
+        keys: list(&["doc:1", "doc:9"]),
+        fields: list(&["title"]),
+        slop: Some(1),
+        is_ordered: true,
+        is_verbatim: true,
+        language: some("english"),
+        scorer: some("BM25STD"),
+        timeout: Some(1000),
+        dialect: Some(2),
+        ..Default::default()
+    };
+    let found = c.ft_search("i", "hello world", one).unwrap();
+    assert_eq!((found.total, found.documents[0].fields.len()), (1, 1));
+    assert!(found.documents[0].explanation.is_some() && found.documents[0].score > 0.0);
+    let found = c.ft_search_nocontent("i", "hello", by_number).unwrap();
+    assert_eq!(found.keys.iter().map(|(key, _)| key.as_slice()).collect::<Vec<_>>(), vec![b"doc:2", b"doc:1"]);
+    assert_eq!(c.ft_search("i", "nothing", SearchOptions::default()).unwrap().documents, vec![]);
+    let parameters = vec![("q".to_string(), east.clone())];
+    let near = SearchOptions { parameters, dialect: Some(2), ..Default::default() };
+    let found = c.ft_search("i", "*=>[KNN 1 @v $q]", near).unwrap();
+    assert_eq!(found.documents[0].key, b"doc:1");
+
+    let steps = [
+        Step::Load(list(&["@title"])),
+        Step::Apply("@number * 2".to_string(), "twice".to_string()),
+        Step::Filter("@twice > 1".to_string()),
+        Step::GroupBy(
+            list(&["@tag"]),
+            vec![
+                Reducer { function: "COUNT".to_string(), arguments: Vec::new(), name: some("count") },
+                Reducer { function: "SUM".to_string(), arguments: list(&["@twice"]), name: some("sum") },
+            ],
+        ),
+        Step::SortBy(vec![("@tag".to_string(), Order::Descending)], Some(10)),
+        Step::Limit(0, 5),
+    ];
+    let rows = c.ft_aggregate("i", "*", &steps, AggregateOptions::default()).unwrap();
+    assert_eq!((rows.rows.len(), rows.cursor), (2, 0));
+    assert_eq!(rows.rows[0]["sum"], Value::Bytes(b"4".to_vec()));
+    let paged = AggregateOptions { cursor: Some(1), cursor_idle: Some(10_000), dialect: Some(2), ..Default::default() };
+    let rows = c.ft_aggregate("i", "*", &[Step::LoadAll], paged.clone()).unwrap();
+    assert_eq!(rows.rows.len(), 1);
+    let rest = c.ft_cursor_read("i", rows.cursor, Some(10)).unwrap();
+    assert_eq!((rest.rows.len(), rest.cursor), (1, 0));
+    let rows = c.ft_aggregate("i", "*", &[], paged).unwrap();
+    c.ft_cursor_del("i", rows.cursor).unwrap();
+
+    let words = [bytes("SEARCH"), bytes("hello"), bytes("VSIM"), bytes("@v"), bytes("$q"), bytes("PARAMS"), bytes("2"),
+        bytes("q"), east];
+    assert_eq!(c.ft_hybrid("i", &words).unwrap()["total_results"], Value::Integer(2));
+    assert!(!matches!(c.ft_profile_search("i", "hello", SearchOptions::default()).unwrap(), Value::Null));
+    assert!(!matches!(c.ft_profile_aggregate("i", "*", &[], AggregateOptions::default()).unwrap(), Value::Null));
+    assert!(c.ft_explain("i", "hello").unwrap().contains("hello"));
+    assert!(!c.ft_explaincli("i", "hello").unwrap().is_empty());
+    assert!(c.ft_info("i").unwrap().contains_key("num_docs"));
+    assert_eq!(c.ft_tagvals("i", "tag").unwrap(), set(&["a", "b"]));
+
+    let spellings = c.ft_spellcheck("i", "helo zzzzzz", Some(1)).unwrap().0;
+    assert_eq!((spellings[0].word.as_str(), spellings[0].suggestions[0].0.as_str()), ("helo", "hello"));
+    assert!(spellings[1].suggestions.is_empty());
+    assert_eq!(c.ft_dictadd("dictionary", &["one", "two"]).unwrap(), 2);
+    assert_eq!(c.ft_dictdel("dictionary", &["one"]).unwrap(), 1);
+    assert_eq!(c.ft_dictdump("dictionary").unwrap(), set(&["two"]));
+    assert_eq!(c.ft_dictdel("dictionary", &["two"]).unwrap(), 1);
+    c.ft_synupdate("i", "greeting", false, &["hi", "hello"]).unwrap();
+    assert_eq!(c.ft_syndump("i").unwrap()["hi"], list(&["greeting"]));
+
+    c.ft_aliasadd("alias", "i").unwrap();
+    c.ft_aliasupdate("alias", "i").unwrap();
+    assert_eq!(c.ft_aliaslist("i").unwrap(), set(&["alias"]));
+    c.ft_aliasdel("alias").unwrap();
+    let timeout = c.ft_config_get("TIMEOUT").unwrap()["TIMEOUT"].clone().unwrap();
+    c.ft_config_set("TIMEOUT", timeout).unwrap();
+
+    assert_eq!(c.ft_sugadd("words", "hello", 1.0, false, Some("one")).unwrap(), 1);
+    assert_eq!(c.ft_sugadd("words", "help", 9.0, true, None).unwrap(), 2);
+    assert_eq!(c.ft_suglen("words").unwrap(), 2);
+    assert_eq!(c.ft_sugget("words", "he", false, Some(5)).unwrap(), list(&["help", "hello"]));
+    let found = c.ft_sugget_withpayloads("words", "hel", true, None).unwrap();
+    assert!(found.iter().any(|(word, _, payload)| word == "hello" && *payload == some("one")));
+    assert!(c.ft_sugdel("words", "help").unwrap());
+
+    c.ft_dropindex("i", true).unwrap();
+    assert_eq!(c.exists(&["doc:1", "doc:2"]).unwrap(), 0);
+}

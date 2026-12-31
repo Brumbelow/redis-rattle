@@ -31,6 +31,7 @@ fn main() {
     messages(&mut cluster);
     println!("commands for the cluster passed");
     moves(&mut nodes, &mut cluster);
+    migrates(&mut nodes, &mut cluster);
     println!("a moving slot passed");
     failovers(&mut nodes, &mut cluster);
     println!("failovers passed");
@@ -128,6 +129,16 @@ fn single(nodes: &mut [Node]) {
     assert!(!c.cluster_links().unwrap().is_empty());
     assert_eq!(c.cluster_shards().unwrap().len(), 3);
     assert!(!c.cluster_bumpepoch().unwrap().is_empty());
+    let names = c.command_list().unwrap();
+    if names.iter().any(|name| name == "cluster|slot-stats") {
+        assert_eq!(c.cluster_myshardid().unwrap().len(), 40);
+        c.set("b", "1").unwrap();
+        let stats = c.cluster_slot_stats(3299, 3300).unwrap();
+        assert_eq!((stats.len(), stats[1].0, stats[1].1["key-count"].clone()), (2, 3300, Value::Integer(1)));
+        let most = c.cluster_slot_stats_orderby("key-count", Some(1), Order::Descending).unwrap();
+        assert_eq!((most.len(), most[0].0), (1, 3300));
+        c.del(&["b"]).unwrap();
+    }
     c.cluster_saveconfig().unwrap();
     c.cluster_delslotsrange(&[(10, 12)]).unwrap();
     c.cluster_addslotsrange(&[(10, 12)]).unwrap();
@@ -347,6 +358,33 @@ fn moves(nodes: &mut [Node], cluster: &mut Cluster) {
     nodes[to].client.cluster_setslot_stable(moving).unwrap();
 }
 
+/// The same with the server's own migration, which Redis has had since 8.4.
+fn migrates(nodes: &mut [Node], cluster: &mut Cluster) {
+    let names = nodes[0].client.command_list().unwrap();
+    if !names.iter().any(|name| name == "cluster|migration") {
+        return;
+    }
+    // `b` is in slot 3300, on the first node.
+    cluster.set("b", "kept").unwrap();
+    for (from, to) in [(0, 1), (1, 0)] {
+        let task = nodes[to].client.cluster_migration_import(&[(3300, 3301), (3303, 3303)]).unwrap();
+        until("the slots move", || {
+            cluster.incr("{b}count").unwrap();
+            let status = nodes[to].client.cluster_migration_status(Some(&task)).unwrap();
+            status.len() == 1 && status[0]["state"] == Value::Bytes(b"completed".to_vec())
+        });
+        assert!(cluster.incr("{b}count").unwrap() > 1);
+        assert_eq!(cluster.get("b").unwrap(), Some("kept".to_string()));
+        assert!(cluster.master_of("b").unwrap().ends_with(&format!(":{}", nodes[to].port)));
+        until("the other node hears of it", || nodes[from].client.get::<String, _>("b").is_err());
+        nodes[from].client.trimslots(&[(3300, 3301)]).unwrap();
+        assert!(!nodes[from].client.cluster_migration_status(None).unwrap().is_empty());
+        assert_eq!(nodes[from].client.cluster_migration_cancel(None).unwrap(), 0);
+        assert_eq!(nodes[from].client.cluster_migration_cancel(Some(&task)).unwrap(), 0);
+    }
+    cluster.del(&["b", "{b}count"]).unwrap();
+}
+
 fn failovers(nodes: &mut [Node], cluster: &mut Cluster) {
     let is_master = |client: &mut Client| client.role().unwrap()[0] == Value::Bytes(b"master".to_vec());
     let set = |cluster: &mut Cluster, round: i64| {
@@ -363,8 +401,8 @@ fn failovers(nodes: &mut [Node], cluster: &mut Cluster) {
     write(cluster, 1);
     for (i, way) in [ClusterFailover::Default, ClusterFailover::Force].into_iter().enumerate() {
         nodes[i + 3].client.cluster_failover(way).unwrap();
-        // It goes on meanwhile. A forced failover doesn't tell the old master, which goes on to take writes for a moment
-        // and then loses them.
+        // It goes on meanwhile. A forced failover doesn't tell the old master, which goes on to take writes for a
+        // moment and then loses them.
         if way == ClusterFailover::Force { set(cluster, 3) } else { write(cluster, 2) }
         until("the replica takes over", || is_master(&mut nodes[i + 3].client));
         until("the old master steps down", || !is_master(&mut nodes[i].client));
@@ -403,7 +441,8 @@ fn coverage(nodes: &mut [Node]) {
     }
     let uncalled: Vec<&String> = names
         .iter()
-        .filter(|name| name.starts_with("cluster|") && *name != "cluster|help")
+        // The nodes send `cluster|syncslots` to each other.
+        .filter(|name| name.starts_with("cluster|") && !["cluster|help", "cluster|syncslots"].contains(&name.as_str()))
         .filter(|name| !called.contains(&format!("cmdstat_{name}")))
         .collect();
     assert!(uncalled.is_empty(), "never called: {uncalled:?}");
