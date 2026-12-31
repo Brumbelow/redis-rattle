@@ -1,0 +1,500 @@
+//! What the commands of `ModuleCommands` can be asked to do besides the usual.
+
+#![dialect(Rust)]
+
+use crate::choices::{Order, limited};
+use crate::command::{Arguments, Command};
+
+/// How `json_get_with` lays its text out.
+#[derive(Clone, Debug, Default)]
+pub struct JsonLayout {
+    /// What each level is indented by.
+    pub indent: String,
+    /// What ends each line.
+    pub newline: String,
+    /// What goes between a colon and a value.
+    pub space: String,
+}
+
+impl Arguments for JsonLayout {
+    fn add_to(self, command: Command) -> Command {
+        command.arg("INDENT").arg(self.indent).arg("NEWLINE").arg(self.newline).arg("SPACE").arg(self.space)
+    }
+}
+
+/// A new Bloom filter, for `bf_insert`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BloomOptions {
+    pub capacity: Option<u64>,
+    /// How often it may take an item for one that it has, such as 0.01.
+    pub error: Option<f64>,
+    /// How many times larger each further filter is.
+    pub expansion: Option<u64>,
+    /// Fails if there is no filter.
+    pub only_existing: bool,
+    /// Fails when the filter is full, and doesn't add another.
+    pub is_fixed: bool,
+}
+
+impl Arguments for BloomOptions {
+    fn add_to(self, command: Command) -> Command {
+        command
+            .option("CAPACITY", self.capacity)
+            .option("ERROR", self.error)
+            .option("EXPANSION", self.expansion)
+            .flag("NOCREATE", self.only_existing)
+            .flag("NONSCALING", self.is_fixed)
+    }
+}
+
+/// A new Cuckoo filter, for `cf_reserve`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CuckooOptions {
+    /// How many items a bucket holds.
+    pub bucket_size: Option<u64>,
+    /// How often to move items before the filter grows.
+    pub most_moves: Option<u64>,
+    pub expansion: Option<u64>,
+}
+
+impl Arguments for CuckooOptions {
+    fn add_to(self, command: Command) -> Command {
+        command
+            .option("BUCKETSIZE", self.bucket_size)
+            .option("MAXITERATIONS", self.most_moves)
+            .option("EXPANSION", self.expansion)
+    }
+}
+
+/// What a time series does with a second sample for the same time.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Duplicates {
+    Refuse,
+    KeepFirst,
+    KeepLast,
+    KeepLowest,
+    KeepHighest,
+    Add,
+}
+
+impl Duplicates {
+    fn word(self) -> &'static str {
+        match self {
+            Duplicates::Refuse => "BLOCK",
+            Duplicates::KeepFirst => "FIRST",
+            Duplicates::KeepLast => "LAST",
+            Duplicates::KeepLowest => "MIN",
+            Duplicates::KeepHighest => "MAX",
+            Duplicates::Add => "SUM",
+        }
+    }
+}
+
+/// How a time series is kept. The commands that add a sample use it if they make the series.
+#[derive(Clone, Debug, Default)]
+pub struct SeriesOptions {
+    /// Milliseconds after which samples go away. 0 keeps them.
+    pub retention: Option<u64>,
+    /// `ts_alter` can't change it.
+    pub is_uncompressed: bool,
+    /// Bytes.
+    pub chunk_size: Option<u64>,
+    pub duplicates: Option<Duplicates>,
+    /// Only for this sample. Only `ts_add` takes it.
+    pub on_duplicate: Option<Duplicates>,
+    /// Leaves out a sample that is this near to the last one, in milliseconds and in value.
+    pub ignore: Option<(u64, f64)>,
+    pub labels: Vec<(String, String)>,
+}
+
+impl Arguments for SeriesOptions {
+    fn add_to(self, command: Command) -> Command {
+        let mut command = command
+            .option("RETENTION", self.retention)
+            .flag("ENCODING", self.is_uncompressed)
+            .flag("UNCOMPRESSED", self.is_uncompressed)
+            .option("CHUNK_SIZE", self.chunk_size)
+            .option("DUPLICATE_POLICY", self.duplicates.map(Duplicates::word))
+            .option("ON_DUPLICATE", self.on_duplicate.map(Duplicates::word));
+        if let Some((time, value)) = self.ignore {
+            command = command.arg("IGNORE").arg(time).arg(value);
+        }
+        // Without a label the word would take all labels away.
+        if self.labels.is_empty() { command } else { command.arg("LABELS").pairs(&self.labels) }
+    }
+}
+
+/// How the samples of each stretch of time become one.
+#[derive(Clone, Debug)]
+pub struct Buckets {
+    /// Such as `avg`, `min`, `max`, `sum`, `count`, `first`, `last`, `std.p` and `twa`. Each gives a value.
+    pub ways: Vec<String>,
+    /// Milliseconds.
+    pub length: u64,
+    /// The time that a bucket starts at, or `-` or `+` for an end of the range.
+    pub align: Option<String>,
+    /// Which time stands for a bucket: `-` for its start, `~` for its middle and `+` for its end.
+    pub time: Option<String>,
+    /// Gives buckets without samples too.
+    pub with_empty: bool,
+}
+
+impl Buckets {
+    pub fn new(way: &str, length: u64) -> Buckets {
+        Buckets { ways: vec![way.to_string()], length, align: None, time: None, with_empty: false }
+    }
+}
+
+impl Arguments for Buckets {
+    fn add_to(self, command: Command) -> Command {
+        command
+            .option("ALIGN", self.align)
+            .arg("AGGREGATION")
+            .arg(self.ways.join(","))
+            .arg(self.length)
+            .option("BUCKETTIMESTAMP", self.time)
+            .flag("EMPTY", self.with_empty)
+    }
+}
+
+/// Which samples to give.
+#[derive(Clone, Debug, Default)]
+pub struct SampleOptions {
+    /// Gives the bucket that a compaction is still filling, too.
+    pub with_latest: bool,
+    /// Only samples of these times.
+    pub times: Vec<i64>,
+    /// Only values from the first to the second.
+    pub between: Option<(f64, f64)>,
+    pub count: Option<u64>,
+    pub buckets: Option<Buckets>,
+}
+
+impl SampleOptions {
+    /// `middle` goes where the commands for several series have their labels.
+    pub(crate) fn add_around(self, command: Command, middle: Labels) -> Command {
+        let mut command = command.flag("LATEST", self.with_latest);
+        if !self.times.is_empty() {
+            command = command.arg("FILTER_BY_TS").args(&self.times);
+        }
+        if let Some((lowest, highest)) = self.between {
+            command = command.arg("FILTER_BY_VALUE").arg(lowest).arg(highest);
+        }
+        command = command.with(middle).option("COUNT", self.count);
+        match self.buckets {
+            Some(buckets) => command.with(buckets),
+            None => command,
+        }
+    }
+}
+
+impl Arguments for SampleOptions {
+    fn add_to(self, command: Command) -> Command {
+        self.add_around(command, Labels::None)
+    }
+}
+
+/// Which of a series' labels to give with it.
+#[derive(Clone, Debug)]
+pub enum Labels {
+    None,
+    All,
+    Of(Vec<String>),
+}
+
+impl Arguments for Labels {
+    fn add_to(self, command: Command) -> Command {
+        match self {
+            Labels::None => command,
+            Labels::All => command.arg("WITHLABELS"),
+            Labels::Of(names) => command.arg("SELECTED_LABELS").args(&names),
+        }
+    }
+}
+
+/// What a search index covers.
+#[derive(Clone, Debug, Default)]
+pub struct IndexOptions {
+    /// Indexes JSON values, and not hashes.
+    pub is_json: bool,
+    /// Only keys that start with one of these.
+    pub prefixes: Vec<String>,
+    /// Only keys whose fields fit an expression, such as `@age>16`.
+    pub filter: Option<String>,
+    pub language: Option<String>,
+    pub language_field: Option<String>,
+    pub score: Option<f64>,
+    pub score_field: Option<String>,
+    /// Lets the index have more than 32 text fields.
+    pub has_many_texts: bool,
+    /// Seconds without a search after which the index goes away.
+    pub temporary: Option<u64>,
+    /// These leave things out that some searches need, to save memory.
+    pub without_offsets: bool,
+    pub without_highlights: bool,
+    pub without_fields: bool,
+    pub without_frequencies: bool,
+    /// Words that aren't indexed, instead of the usual ones.
+    pub stopwords: Option<Vec<String>>,
+    /// Doesn't index the keys that are there already.
+    pub skips_existing: bool,
+}
+
+impl Arguments for IndexOptions {
+    fn add_to(self, command: Command) -> Command {
+        let mut command = command.arg("ON").arg(if self.is_json { "JSON" } else { "HASH" });
+        if !self.prefixes.is_empty() {
+            command = command.arg("PREFIX").counted(&self.prefixes);
+        }
+        command = command
+            .option("FILTER", self.filter)
+            .option("LANGUAGE", self.language)
+            .option("LANGUAGE_FIELD", self.language_field)
+            .option("SCORE", self.score)
+            .option("SCORE_FIELD", self.score_field)
+            .flag("MAXTEXTFIELDS", self.has_many_texts)
+            .option("TEMPORARY", self.temporary)
+            .flag("NOOFFSETS", self.without_offsets)
+            .flag("NOHL", self.without_highlights)
+            .flag("NOFIELDS", self.without_fields)
+            .flag("NOFREQS", self.without_frequencies);
+        if let Some(words) = self.stopwords {
+            command = command.arg("STOPWORDS").counted(&words);
+        }
+        command.flag("SKIPINITIALSCAN", self.skips_existing)
+    }
+}
+
+/// A field of a search index.
+#[derive(Clone, Debug)]
+pub struct Field {
+    /// The hash's field, or a path such as `$.name` for JSON.
+    pub name: String,
+    /// What searches call it, if that is another name.
+    pub alias: Option<String>,
+    pub kind: FieldKind,
+    pub is_sortable: bool,
+    /// Only for sorting, and not to be searched.
+    pub is_unindexed: bool,
+    /// Lets searches look for empty texts.
+    pub indexes_empty: bool,
+    /// Lets searches look for keys without the field.
+    pub indexes_missing: bool,
+}
+
+impl Field {
+    pub fn new(name: &str, kind: FieldKind) -> Field {
+        Field {
+            name: name.to_string(),
+            alias: None,
+            kind,
+            is_sortable: false,
+            is_unindexed: false,
+            indexes_empty: false,
+            indexes_missing: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum FieldKind {
+    /// More words about it, such as `NOSTEM`, or `WEIGHT` and a number.
+    Text(Vec<String>),
+    /// More words about it, such as `CASESENSITIVE`, or `SEPARATOR` and a character.
+    Tag(Vec<String>),
+    Numeric,
+    Geo,
+    GeoShape,
+    /// The algorithm, which is `FLAT`, `HNSW` or `SVS-VAMANA`, and its settings, such as `DIM` and `2`.
+    Vector(String, Vec<(String, String)>),
+}
+
+impl Arguments for &[Field] {
+    fn add_to(self, mut command: Command) -> Command {
+        for field in self {
+            command = command.arg(&field.name).option("AS", field.alias.as_ref());
+            command = match &field.kind {
+                FieldKind::Text(words) => command.arg("TEXT").args(words),
+                FieldKind::Tag(words) => command.arg("TAG").args(words),
+                FieldKind::Numeric => command.arg("NUMERIC"),
+                FieldKind::Geo => command.arg("GEO"),
+                FieldKind::GeoShape => command.arg("GEOSHAPE"),
+                FieldKind::Vector(algorithm, settings) => {
+                    command.arg("VECTOR").arg(algorithm).arg(settings.len() * 2).pairs(settings)
+                }
+            };
+            command = command
+                .flag("INDEXEMPTY", field.indexes_empty)
+                .flag("INDEXMISSING", field.indexes_missing)
+                .flag("SORTABLE", field.is_sortable)
+                .flag("NOINDEX", field.is_unindexed);
+        }
+        command
+    }
+}
+
+/// How `ft_search` searches.
+#[derive(Clone, Debug)]
+pub struct SearchOptions {
+    /// Takes words as they are, without other forms of them.
+    pub is_verbatim: bool,
+    /// Only these keys.
+    pub keys: Vec<String>,
+    /// Only text in these fields.
+    pub fields: Vec<String>,
+    /// Gives only these fields.
+    pub gives: Vec<String>,
+    /// How many other words may be between the query's.
+    pub slop: Option<u64>,
+    /// The query's words have to come in its order.
+    pub is_ordered: bool,
+    pub language: Option<String>,
+    pub scorer: Option<String>,
+    /// Says how each score came about.
+    pub explains: bool,
+    /// Sorts by a field, and not by score.
+    pub sort_by: Option<(String, Order)>,
+    /// Where to start and how many to give. Redis gives 10 if it isn't told.
+    pub limit: Option<(i64, i64)>,
+    /// Values for the `$name`s in the query. Vectors go here, as the bytes of their numbers.
+    pub parameters: Vec<(String, Vec<u8>)>,
+    /// Milliseconds.
+    pub timeout: Option<u64>,
+    pub dialect: Option<u64>,
+}
+
+impl Default for SearchOptions {
+    fn default() -> SearchOptions {
+        SearchOptions {
+            is_verbatim: false,
+            keys: Vec::new(),
+            fields: Vec::new(),
+            gives: Vec::new(),
+            slop: None,
+            is_ordered: false,
+            language: None,
+            scorer: None,
+            explains: false,
+            sort_by: None,
+            limit: None,
+            parameters: Vec::new(),
+            timeout: None,
+            dialect: None,
+        }
+    }
+}
+
+impl Arguments for SearchOptions {
+    fn add_to(self, command: Command) -> Command {
+        let mut command = command.flag("VERBATIM", self.is_verbatim);
+        for (word, items) in [("INKEYS", &self.keys), ("INFIELDS", &self.fields), ("RETURN", &self.gives)] {
+            if !items.is_empty() {
+                command = command.arg(word).counted(items);
+            }
+        }
+        command = command
+            .option("SLOP", self.slop)
+            .option("TIMEOUT", self.timeout)
+            .flag("INORDER", self.is_ordered)
+            .option("LANGUAGE", self.language)
+            .option("SCORER", self.scorer)
+            .flag("EXPLAINSCORE", self.explains);
+        if let Some((field, order)) = self.sort_by {
+            command = command.arg("SORTBY").arg(field).with(order);
+        }
+        parameters(limited(command, self.limit), &self.parameters).option("DIALECT", self.dialect)
+    }
+}
+
+fn parameters(command: Command, parameters: &[(String, Vec<u8>)]) -> Command {
+    if parameters.is_empty() {
+        return command;
+    }
+    command.arg("PARAMS").arg(parameters.len() * 2).pairs(parameters)
+}
+
+/// A step of `ft_aggregate`. Each works on the rows that the one before it gives. Fields start with `@`.
+#[derive(Clone, Debug)]
+pub enum Step {
+    /// Adds fields that the index can't sort by.
+    Load(Vec<String>),
+    LoadAll,
+    /// Makes one row of all that have the same values in these fields.
+    GroupBy(Vec<String>, Vec<Reducer>),
+    /// The second is how many rows to give.
+    SortBy(Vec<(String, Order)>, Option<u64>),
+    /// Works out an expression and gives it a name.
+    Apply(String, String),
+    /// Keeps the rows for which an expression is true.
+    Filter(String),
+    Limit(i64, i64),
+}
+
+/// What becomes of a group of rows.
+#[derive(Clone, Debug)]
+pub struct Reducer {
+    /// Such as `COUNT`, `SUM`, `AVG` or `TOLIST`.
+    pub function: String,
+    pub arguments: Vec<String>,
+    pub name: Option<String>,
+}
+
+impl Arguments for &[Step] {
+    fn add_to(self, mut command: Command) -> Command {
+        for step in self {
+            command = match step {
+                Step::Load(fields) => command.arg("LOAD").counted(fields),
+                Step::LoadAll => command.arg("LOAD").arg("*"),
+                Step::GroupBy(fields, reducers) => {
+                    let mut command = command.arg("GROUPBY").counted(fields);
+                    for reducer in reducers {
+                        command = command
+                            .arg("REDUCE")
+                            .arg(&reducer.function)
+                            .counted(&reducer.arguments)
+                            .option("AS", reducer.name.as_ref());
+                    }
+                    command
+                }
+                Step::SortBy(fields, most) => {
+                    let mut words = Vec::new();
+                    for (field, order) in fields {
+                        words.push(field.as_str());
+                        match order {
+                            Order::Default => {}
+                            Order::Ascending => words.push("ASC"),
+                            Order::Descending => words.push("DESC"),
+                        }
+                    }
+                    command.arg("SORTBY").counted(&words).option("MAX", *most)
+                }
+                Step::Apply(expression, name) => command.arg("APPLY").arg(expression).arg("AS").arg(name),
+                Step::Filter(expression) => command.arg("FILTER").arg(expression),
+                Step::Limit(start, count) => command.arg("LIMIT").arg(*start).arg(*count),
+            };
+        }
+        command
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct AggregateOptions {
+    pub is_verbatim: bool,
+    /// Gives so many rows at a time. `ft_cursor_read` gives the rest.
+    pub cursor: Option<u64>,
+    /// Milliseconds without a read after which the cursor goes away.
+    pub cursor_idle: Option<u64>,
+    pub parameters: Vec<(String, Vec<u8>)>,
+    pub timeout: Option<u64>,
+    pub dialect: Option<u64>,
+}
+
+impl Arguments for AggregateOptions {
+    fn add_to(self, command: Command) -> Command {
+        let mut command = command.flag("VERBATIM", self.is_verbatim).option("TIMEOUT", self.timeout);
+        if let Some(count) = self.cursor {
+            command = command.arg("WITHCURSOR").arg("COUNT").arg(count).option("MAXIDLE", self.cursor_idle);
+        }
+        parameters(command, &self.parameters).option("DIALECT", self.dialect)
+    }
+}

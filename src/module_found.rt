@@ -1,0 +1,276 @@
+//! Replies of `ModuleCommands` that have a shape of their own. RESP2 and RESP3 differ in most of them.
+
+#![dialect(Rust)]
+
+use crate::error::{Error, Result};
+use crate::from_value::FromValue;
+use crate::value::Value;
+use std::collections::BTreeMap;
+
+/// The types of the values at a path, such as `object`. It is empty if there is no key.
+#[derive(Clone, Debug, PartialEq)]
+pub struct JsonTypes(pub Vec<String>);
+
+impl FromValue for JsonTypes {
+    fn from_value(value: Value) -> Result<JsonTypes> {
+        let mut types = Vec::new();
+        gather_types(value, &mut types)?;
+        Ok(JsonTypes(types))
+    }
+}
+
+/// RESP3 puts a list into another.
+fn gather_types(value: Value, types: &mut Vec<String>) -> Result<()> {
+    match value {
+        Value::Null => {}
+        Value::Array(items) => {
+            for item in items {
+                gather_types(item, types)?;
+            }
+        }
+        value => types.push(String::from_value(value)?),
+    }
+    Ok(())
+}
+
+/// The new numbers at a path, or None for a value that isn't a number.
+#[derive(Clone, Debug, PartialEq)]
+pub struct JsonNumbers(pub Vec<Option<f64>>);
+
+impl FromValue for JsonNumbers {
+    fn from_value(value: Value) -> Result<JsonNumbers> {
+        if let Value::Array(_) = value {
+            return Ok(JsonNumbers(Vec::from_value(value)?));
+        }
+        // RESP2 has it as JSON: a number, or a list of them.
+        let text = String::from_value(value)?;
+        let list = text.trim_start_matches('[').trim_end_matches(']');
+        let mut numbers = Vec::new();
+        for word in list.split(',').map(|word| word.trim()).filter(|word| !word.is_empty()) {
+            numbers.push(match word {
+                "null" => None,
+                word => Some(word.parse::<f64>().map_err(|_| Error::Type("a list of numbers"))?),
+            });
+        }
+        Ok(JsonNumbers(numbers))
+    }
+}
+
+/// A time in milliseconds since 1970, and a value for each way of `Buckets`, or just one without them.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Sample {
+    pub time: i64,
+    pub values: Vec<f64>,
+}
+
+impl FromValue for Sample {
+    fn from_value(value: Value) -> Result<Sample> {
+        let mut items = Vec::<Value>::from_value(value)?.into_iter();
+        let time = match items.next() {
+            Some(time) => i64::from_value(time)?,
+            None => return Err(Error::Type("a sample")),
+        };
+        Ok(Sample { time, values: items.map(f64::from_value).collect::<Result<Vec<f64>>>()? })
+    }
+}
+
+/// One of several time series, or a group of them.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Series {
+    /// The key, or `label=value` for a group.
+    pub name: String,
+    /// The labels that were asked for. One that the series doesn't have is None.
+    pub labels: BTreeMap<String, Option<String>>,
+    pub samples: Vec<Sample>,
+}
+
+impl FromValue for Series {
+    fn from_value(value: Value) -> Result<Series> {
+        let mut items = Vec::<Value>::from_value(value)?;
+        // RESP3 has a map from the name to the rest, which says more in between.
+        if items.len() == 2 {
+            if let Some(Value::Array(rest)) = items.pop() {
+                items.extend(rest);
+            }
+        }
+        let samples = items.pop();
+        let mut items = items.into_iter();
+        let (name, labels, samples) = match (items.next(), items.next(), samples) {
+            (Some(name), Some(labels), Some(Value::Array(samples))) => (name, labels, samples),
+            _ => return Err(Error::Type("a time series")),
+        };
+        // `ts_mget` has one sample there and not a list.
+        let samples = match samples.first() {
+            Some(Value::Integer(_)) => vec![Sample::from_value(Value::Array(samples))?],
+            _ => Sample::from_items(samples)?,
+        };
+        Ok(Series { name: String::from_value(name)?, labels: BTreeMap::from_value(labels)?, samples })
+    }
+}
+
+/// What a search found.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Document {
+    pub key: Vec<u8>,
+    pub score: f64,
+    /// How the score came about, if the search was asked to say.
+    pub explanation: Option<Value>,
+    /// The fields, or for JSON one that is called `$`.
+    pub fields: BTreeMap<String, Vec<u8>>,
+}
+
+impl Document {
+    /// RESP2's score, which is a list if it is explained.
+    fn new(key: Value, score: Value, fields: Value) -> Result<Document> {
+        let (score, explanation) = match score {
+            Value::Array(items) => {
+                let (score, explanation) = FromValue::from_value(Value::Array(items))?;
+                (score, Some(explanation))
+            }
+            score => (f64::from_value(score)?, None),
+        };
+        Ok(Document { key: Vec::from_value(key)?, score, explanation, fields: BTreeMap::from_value(fields)? })
+    }
+}
+
+/// Some of the documents that a search found, best first.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Documents {
+    /// How many there are in all.
+    pub total: i64,
+    pub documents: Vec<Document>,
+}
+
+impl FromValue for Documents {
+    fn from_value(value: Value) -> Result<Documents> {
+        let (total, items) = match results(value)? {
+            Results::Maps(total, maps) => {
+                let mut documents = Vec::new();
+                for mut map in maps {
+                    let mut take = |name: &str| map.remove(name).unwrap_or(Value::Null);
+                    documents.push(Document::new(take("id"), take("score"), take("extra_attributes"))?);
+                }
+                return Ok(Documents { total, documents });
+            }
+            Results::Items(total, items) => (total, items),
+        };
+        let mut documents = Vec::new();
+        for (key, score, fields) in <(Value, Value, Value)>::from_items(items)? {
+            documents.push(Document::new(key, score, fields)?);
+        }
+        Ok(Documents { total, documents })
+    }
+}
+
+/// The keys that a search found, best first, and their scores.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Keys {
+    /// How many there are in all.
+    pub total: i64,
+    pub keys: Vec<(Vec<u8>, f64)>,
+}
+
+impl FromValue for Keys {
+    fn from_value(value: Value) -> Result<Keys> {
+        match results(value)? {
+            Results::Maps(total, maps) => {
+                let mut keys = Vec::new();
+                for mut map in maps {
+                    let mut take = |name: &str| map.remove(name).unwrap_or(Value::Null);
+                    keys.push((Vec::from_value(take("id"))?, f64::from_value(take("score"))?));
+                }
+                Ok(Keys { total, keys })
+            }
+            Results::Items(total, items) => Ok(Keys { total, keys: Vec::from_value(Value::Array(items))? }),
+        }
+    }
+}
+
+/// The rows of an aggregation.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Rows {
+    pub rows: Vec<BTreeMap<String, Value>>,
+    /// For `ft_cursor_read`, or 0 if there are no more rows or there was no cursor.
+    pub cursor: i64,
+}
+
+impl FromValue for Rows {
+    fn from_value(value: Value) -> Result<Rows> {
+        let (value, cursor) = match value {
+            // RESP2 without a cursor starts with a number, and the rows follow.
+            Value::Array(mut items) if items.len() == 2 && !matches!(items[0], Value::Integer(_)) => {
+                let cursor = items.pop().unwrap_or(Value::Null);
+                (items.pop().unwrap_or(Value::Null), i64::from_value(cursor)?)
+            }
+            value => (value, 0),
+        };
+        let mut rows = Vec::new();
+        match results(value)? {
+            Results::Maps(_, maps) => {
+                for mut map in maps {
+                    rows.push(BTreeMap::from_value(map.remove("extra_attributes").unwrap_or(Value::Null))?);
+                }
+            }
+            Results::Items(_, items) => {
+                for item in items {
+                    rows.push(BTreeMap::from_value(item)?);
+                }
+            }
+        }
+        Ok(Rows { rows, cursor })
+    }
+}
+
+/// A search's results: RESP3 has a map for each, and RESP2 has all in one list.
+enum Results {
+    Maps(i64, Vec<BTreeMap<String, Value>>),
+    Items(i64, Vec<Value>),
+}
+
+fn results(value: Value) -> Result<Results> {
+    match value {
+        Value::Map(_) => {
+            let mut parts = BTreeMap::<String, Value>::from_value(value)?;
+            match (parts.remove("total_results"), parts.remove("results")) {
+                (Some(total), Some(results)) => Ok(Results::Maps(i64::from_value(total)?, Vec::from_value(results)?)),
+                _ => Err(Error::Type("search results")),
+            }
+        }
+        value => {
+            let mut items = Vec::<Value>::from_value(value)?;
+            if items.is_empty() {
+                return Err(Error::Type("search results"));
+            }
+            let total = i64::from_value(items.remove(0))?;
+            Ok(Results::Items(total, items))
+        }
+    }
+}
+
+/// A word that isn't in the index, and words that are, with how good each is.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Spelling {
+    pub word: String,
+    pub suggestions: Vec<(String, f64)>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Spellings(pub Vec<Spelling>);
+
+impl FromValue for Spellings {
+    fn from_value(value: Value) -> Result<Spellings> {
+        let mut spellings = Vec::new();
+        if let Value::Map(_) = value {
+            let results = BTreeMap::<String, Value>::from_value(value)?.remove("results").unwrap_or(Value::Null);
+            for (word, maps) in Vec::<(String, Vec<Vec<(String, f64)>>)>::from_value(results)? {
+                spellings.push(Spelling { word, suggestions: maps.into_iter().flatten().collect() });
+            }
+            return Ok(Spellings(spellings));
+        }
+        for (_, word, pairs) in Vec::<(String, String, Vec<(f64, String)>)>::from_value(value)? {
+            let suggestions = pairs.into_iter().map(|(score, word)| (word, score)).collect();
+            spellings.push(Spelling { word, suggestions });
+        }
+        Ok(Spellings(spellings))
+    }
+}

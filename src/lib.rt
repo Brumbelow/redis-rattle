@@ -18,6 +18,9 @@ mod error;
 mod found;
 mod from_value;
 mod ledger;
+mod module_choices;
+mod module_commands;
+mod module_found;
 mod monitor;
 mod options;
 mod parse;
@@ -47,6 +50,11 @@ pub use found::{
 };
 pub use from_value::FromValue;
 pub use ledger::Ledger;
+pub use module_choices::*;
+pub use module_commands::ModuleCommands;
+pub use module_found::{
+    Document, Documents, JsonNumbers, JsonTypes, Keys, Rows, Sample, Series, Spelling, Spellings,
+};
 pub use monitor::{Monitor, Monitored};
 pub use options::{Address, Options, Protocol};
 pub use parse::parse;

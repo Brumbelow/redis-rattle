@@ -1,0 +1,348 @@
+//! The commands of the modules that come with Redis 8: JSON, search, time series, and the filters and sketches.
+
+#![dialect(Rust)]
+
+use crate::choices::When;
+use crate::command::{Argument, Command, cmd};
+use crate::commands::commands;
+use crate::connection::Connection;
+use crate::error::Result;
+use crate::from_value::FromValue;
+use crate::module_choices::*;
+use crate::module_found::{Documents, JsonNumbers, JsonTypes, Keys, Rows, Series, Spellings};
+use crate::pipeline::Pipeline;
+use crate::value::Value;
+use std::collections::{BTreeMap, BTreeSet};
+
+commands! {
+    /// Like `Commands`, for a server that has the modules.
+    trait ModuleCommands;
+
+    // ---- JSON. A path that starts with `$` may lead to several values, and then a reply is a list with None for each
+    // value of another type. The older kind, such as `.a`, leads to one, and a reply is about that one alone.
+
+    /// The new lengths.
+    fn json_arrappend[T]<K, V>(key: K, path: &str, values: &[V]) -> T =
+        cmd("JSON.ARRAPPEND").arg(key).arg(path).args(values);
+    /// Where the value is, or -1.
+    fn json_arrindex[T]<K, V>(key: K, path: &str, value: V) -> T =
+        cmd("JSON.ARRINDEX").arg(key).arg(path).arg(value);
+    /// It looks from `start` on and before `end`, where 0 is the end of the array.
+    fn json_arrindex_range[T]<K, V>(key: K, path: &str, value: V, start: i64, end: i64) -> T =
+        cmd("JSON.ARRINDEX").arg(key).arg(path).arg(value).arg(start).arg(end);
+    fn json_arrinsert[T]<K, V>(key: K, path: &str, index: i64, values: &[V]) -> T =
+        cmd("JSON.ARRINSERT").arg(key).arg(path).arg(index).args(values);
+    fn json_arrlen[T]<K>(key: K, path: &str) -> T = cmd("JSON.ARRLEN").arg(key).arg(path);
+    /// Removes the value at an index and gives it as JSON. An index of -1 is the last.
+    fn json_arrpop[T]<K>(key: K, path: &str, index: i64) -> T = cmd("JSON.ARRPOP").arg(key).arg(path).arg(index);
+    /// Keeps the values from `first` to `last`.
+    fn json_arrtrim[T]<K>(key: K, path: &str, first: i64, last: i64) -> T =
+        cmd("JSON.ARRTRIM").arg(key).arg(path).arg(first).arg(last);
+    /// Empties arrays and objects, and sets numbers to 0. It gives how many it changed.
+    fn json_clear<K>(key: K, path: &str) -> i64 = cmd("JSON.CLEAR").arg(key).arg(path);
+    /// Bytes.
+    fn json_debug_memory[T]<K>(key: K, path: &str) -> T = cmd("JSON.DEBUG").arg("MEMORY").arg(key).arg(path);
+    fn json_del<K>(key: K, path: &str) -> i64 = cmd("JSON.DEL").arg(key).arg(path);
+    /// The same as `json_del`.
+    fn json_forget<K>(key: K, path: &str) -> i64 = cmd("JSON.FORGET").arg(key).arg(path);
+    /// The whole value for no path, a list of values for one that starts with `$`, and an object with such lists for
+    /// several.
+    fn json_get[T]<K>(key: K, paths: &[&str]) -> Option<T> = cmd("JSON.GET").arg(key).args(paths);
+    fn json_get_with[T]<K>(key: K, paths: &[&str], layout: JsonLayout) -> Option<T> =
+        cmd("JSON.GET").arg(key).with(layout).args(paths);
+    /// Changes the value as RFC 7396 says: null removes a member, and other members are added or replaced.
+    fn json_merge<K, V>(key: K, path: &str, value: V) -> () = cmd("JSON.MERGE").arg(key).arg(path).arg(value);
+    fn json_mget[T]<K>(keys: &[K], path: &str) -> Vec<Option<T>> = cmd("JSON.MGET").args(keys).arg(path);
+    /// Takes a key, a path and a value for each.
+    fn json_mset<K, P, V>(values: &[(K, P, V)]) -> () = triples(cmd("JSON.MSET"), values);
+    fn json_numincrby<K>(key: K, path: &str, by: f64) -> JsonNumbers =
+        cmd("JSON.NUMINCRBY").arg(key).arg(path).arg(by);
+    fn json_nummultby<K>(key: K, path: &str, by: f64) -> JsonNumbers =
+        cmd("JSON.NUMMULTBY").arg(key).arg(path).arg(by);
+    fn json_numpowby<K>(key: K, path: &str, by: f64) -> JsonNumbers =
+        cmd("JSON.NUMPOWBY").arg(key).arg(path).arg(by);
+    fn json_objkeys[T]<K>(key: K, path: &str) -> T = cmd("JSON.OBJKEYS").arg(key).arg(path);
+    fn json_objlen[T]<K>(key: K, path: &str) -> T = cmd("JSON.OBJLEN").arg(key).arg(path);
+    /// The value as Redis's own types.
+    fn json_resp<K>(key: K, path: &str) -> Value = cmd("JSON.RESP").arg(key).arg(path);
+    /// The value is JSON, so a text needs its quotes.
+    fn json_set<K, V>(key: K, path: &str, value: V) -> () = cmd("JSON.SET").arg(key).arg(path).arg(value);
+    /// Whether it was set.
+    fn json_set_with<K, V>(key: K, path: &str, value: V, when: When) -> bool =
+        cmd("JSON.SET").arg(key).arg(path).arg(value).with(when);
+    /// The new lengths. The text is JSON, with quotes.
+    fn json_strappend[T]<K, V>(key: K, path: &str, text: V) -> T =
+        cmd("JSON.STRAPPEND").arg(key).arg(path).arg(text);
+    fn json_strlen[T]<K>(key: K, path: &str) -> T = cmd("JSON.STRLEN").arg(key).arg(path);
+    fn json_toggle[T]<K>(key: K, path: &str) -> T = cmd("JSON.TOGGLE").arg(key).arg(path);
+    fn json_type<K>(key: K, path: &str) -> JsonTypes = cmd("JSON.TYPE").arg(key).arg(path);
+
+    // ---- Bloom filters, which know what they don't have
+
+    /// Whether the item is new.
+    fn bf_add<K, V>(key: K, item: V) -> bool = cmd("BF.ADD").arg(key).arg(item);
+    fn bf_card<K>(key: K) -> i64 = cmd("BF.CARD").arg(key);
+    fn bf_exists<K, V>(key: K, item: V) -> bool = cmd("BF.EXISTS").arg(key).arg(item);
+    fn bf_info<K>(key: K) -> BTreeMap<String, Value> = cmd("BF.INFO").arg(key);
+    /// Adds items to a filter, and makes it first if there is none.
+    fn bf_insert<K, V>(key: K, options: BloomOptions, items: &[V]) -> Vec<bool> =
+        cmd("BF.INSERT").arg(key).with(options).arg("ITEMS").args(items);
+    fn bf_loadchunk<K>(key: K, place: i64, chunk: &[u8]) -> () =
+        cmd("BF.LOADCHUNK").arg(key).arg(place).arg(chunk);
+    fn bf_madd<K, V>(key: K, items: &[V]) -> Vec<bool> = cmd("BF.MADD").arg(key).args(items);
+    fn bf_mexists<K, V>(key: K, items: &[V]) -> Vec<bool> = cmd("BF.MEXISTS").arg(key).args(items);
+    fn bf_reserve<K>(key: K, error: f64, capacity: u64, expansion: Option<u64>, is_fixed: bool) -> () =
+        cmd("BF.RESERVE").arg(key).arg(error).arg(capacity).option("EXPANSION", expansion)
+            .flag("NONSCALING", is_fixed);
+    /// A place and a chunk for `bf_loadchunk`. Start with 0 and go on with the place that it gives, until that is 0.
+    fn bf_scandump<K>(key: K, place: i64) -> (i64, Vec<u8>) = cmd("BF.SCANDUMP").arg(key).arg(place);
+
+    // ---- Cuckoo filters, which can also delete
+
+    fn cf_add<K, V>(key: K, item: V) -> bool = cmd("CF.ADD").arg(key).arg(item);
+    fn cf_addnx<K, V>(key: K, item: V) -> bool = cmd("CF.ADDNX").arg(key).arg(item);
+    fn cf_compact<K>(key: K) -> () = cmd("CF.COMPACT").arg(key);
+    /// How often the item may be in the filter.
+    fn cf_count<K, V>(key: K, item: V) -> i64 = cmd("CF.COUNT").arg(key).arg(item);
+    fn cf_del<K, V>(key: K, item: V) -> bool = cmd("CF.DEL").arg(key).arg(item);
+    fn cf_exists<K, V>(key: K, item: V) -> bool = cmd("CF.EXISTS").arg(key).arg(item);
+    fn cf_info<K>(key: K) -> BTreeMap<String, Value> = cmd("CF.INFO").arg(key);
+    fn cf_insert<K, V>(key: K, capacity: Option<u64>, only_existing: bool, items: &[V]) -> Vec<bool> =
+        cmd("CF.INSERT").arg(key).option("CAPACITY", capacity).flag("NOCREATE", only_existing).arg("ITEMS").args(items);
+    /// One number for each item: 1 if it was added, 0 if it may have been there, and -1 if the filter is full.
+    fn cf_insertnx<K, V>(key: K, capacity: Option<u64>, only_existing: bool, items: &[V]) -> Vec<i64> =
+        cmd("CF.INSERTNX").arg(key).option("CAPACITY", capacity).flag("NOCREATE", only_existing).arg("ITEMS")
+            .args(items);
+    fn cf_loadchunk<K>(key: K, place: i64, chunk: &[u8]) -> () =
+        cmd("CF.LOADCHUNK").arg(key).arg(place).arg(chunk);
+    fn cf_mexists<K, V>(key: K, items: &[V]) -> Vec<bool> = cmd("CF.MEXISTS").arg(key).args(items);
+    fn cf_reserve<K>(key: K, capacity: u64, options: CuckooOptions) -> () =
+        cmd("CF.RESERVE").arg(key).arg(capacity).with(options);
+    /// Like `bf_scandump`. At the end there is no chunk.
+    fn cf_scandump<K>(key: K, place: i64) -> (i64, Option<Vec<u8>>) = cmd("CF.SCANDUMP").arg(key).arg(place);
+
+    // ---- Count-min sketches, which say about how often an item came
+
+    /// The new counts.
+    fn cms_incrby<K, V>(key: K, items: &[(V, i64)]) -> Vec<i64> = cmd("CMS.INCRBY").arg(key).pairs(items);
+    fn cms_info<K>(key: K) -> BTreeMap<String, Value> = cmd("CMS.INFO").arg(key);
+    fn cms_initbydim<K>(key: K, width: u64, depth: u64) -> () =
+        cmd("CMS.INITBYDIM").arg(key).arg(width).arg(depth);
+    /// Takes how far off a count may be, as a part of all counts, and how often it may be further off.
+    fn cms_initbyprob<K>(key: K, error: f64, probability: f64) -> () =
+        cmd("CMS.INITBYPROB").arg(key).arg(error).arg(probability);
+    /// Makes `destination` the sum of sketches, each times its weight.
+    fn cms_merge<D, K>(destination: D, sources: &[(K, i64)]) -> () =
+        weighted(cmd("CMS.MERGE").arg(destination).arg(sources.len()), sources);
+    fn cms_query<K, V>(key: K, items: &[V]) -> Vec<i64> = cmd("CMS.QUERY").arg(key).args(items);
+
+    // ---- Top-k, which keeps the items that came most often
+
+    /// The item that each one pushed out, if any.
+    fn topk_add[T]<K, V>(key: K, items: &[V]) -> Vec<Option<T>> = cmd("TOPK.ADD").arg(key).args(items);
+    fn topk_count<K, V>(key: K, items: &[V]) -> Vec<i64> = cmd("TOPK.COUNT").arg(key).args(items);
+    fn topk_incrby[T]<K, V>(key: K, items: &[(V, i64)]) -> Vec<Option<T>> =
+        cmd("TOPK.INCRBY").arg(key).pairs(items);
+    fn topk_info<K>(key: K) -> BTreeMap<String, Value> = cmd("TOPK.INFO").arg(key);
+    fn topk_list[T]<K>(key: K) -> Vec<T> = cmd("TOPK.LIST").arg(key);
+    fn topk_list_withcount[T]<K>(key: K) -> Vec<(T, i64)> = cmd("TOPK.LIST").arg(key).arg("WITHCOUNT");
+    fn topk_query<K, V>(key: K, items: &[V]) -> Vec<bool> = cmd("TOPK.QUERY").arg(key).args(items);
+    fn topk_reserve<K>(key: K, count: u64) -> () = cmd("TOPK.RESERVE").arg(key).arg(count);
+    fn topk_reserve_with<K>(key: K, count: u64, width: u64, depth: u64, decay: f64) -> () =
+        cmd("TOPK.RESERVE").arg(key).arg(count).arg(width).arg(depth).arg(decay);
+
+    // ---- t-digests, which say about where a number is among others. An empty one gives numbers that aren't any.
+
+    fn tdigest_add<K>(key: K, numbers: &[f64]) -> () = cmd("TDIGEST.ADD").arg(key).args(numbers);
+    fn tdigest_byrank<K>(key: K, ranks: &[u64]) -> Vec<f64> = cmd("TDIGEST.BYRANK").arg(key).args(ranks);
+    fn tdigest_byrevrank<K>(key: K, ranks: &[u64]) -> Vec<f64> = cmd("TDIGEST.BYREVRANK").arg(key).args(ranks);
+    /// The part of the numbers that are lower, from 0 to 1.
+    fn tdigest_cdf<K>(key: K, numbers: &[f64]) -> Vec<f64> = cmd("TDIGEST.CDF").arg(key).args(numbers);
+    /// A higher compression is more exact and takes more memory. Redis takes 100 if it isn't told.
+    fn tdigest_create<K>(key: K, compression: Option<u64>) -> () =
+        cmd("TDIGEST.CREATE").arg(key).option("COMPRESSION", compression);
+    fn tdigest_info<K>(key: K) -> BTreeMap<String, Value> = cmd("TDIGEST.INFO").arg(key);
+    fn tdigest_max<K>(key: K) -> f64 = cmd("TDIGEST.MAX").arg(key);
+    fn tdigest_merge<D, K>(destination: D, sources: &[K], compression: Option<u64>, replaces: bool) -> () =
+        cmd("TDIGEST.MERGE").arg(destination).counted(sources).option("COMPRESSION", compression)
+            .flag("OVERRIDE", replaces);
+    fn tdigest_min<K>(key: K) -> f64 = cmd("TDIGEST.MIN").arg(key);
+    /// The numbers that such parts of all are lower than.
+    fn tdigest_quantile<K>(key: K, parts: &[f64]) -> Vec<f64> = cmd("TDIGEST.QUANTILE").arg(key).args(parts);
+    fn tdigest_rank<K>(key: K, numbers: &[f64]) -> Vec<i64> = cmd("TDIGEST.RANK").arg(key).args(numbers);
+    fn tdigest_reset<K>(key: K) -> () = cmd("TDIGEST.RESET").arg(key);
+    fn tdigest_revrank<K>(key: K, numbers: &[f64]) -> Vec<i64> = cmd("TDIGEST.REVRANK").arg(key).args(numbers);
+    /// The mean of the numbers between two parts of all.
+    fn tdigest_trimmed_mean<K>(key: K, low: f64, high: f64) -> f64 =
+        cmd("TDIGEST.TRIMMED_MEAN").arg(key).arg(low).arg(high);
+
+    // ---- Time series. Times are milliseconds since 1970, `*` is now, and `-` and `+` are the ends.
+
+    /// The sample's time.
+    fn ts_add<K, I>(key: K, time: I, value: f64, options: SeriesOptions) -> i64 =
+        cmd("TS.ADD").arg(key).arg(time).arg(value).with(options);
+    fn ts_alter<K>(key: K, options: SeriesOptions) -> () = cmd("TS.ALTER").arg(key).with(options);
+    fn ts_create<K>(key: K, options: SeriesOptions) -> () = cmd("TS.CREATE").arg(key).with(options);
+    /// Keeps `destination` as what `buckets` makes of the source. Only their ways, of which there is one, length and
+    /// alignment count.
+    fn ts_createrule<A, B>(source: A, destination: B, buckets: Buckets) -> () =
+        rule(cmd("TS.CREATERULE").arg(source).arg(destination), buckets);
+    /// Adds a sample that is so much lower than the last one. Without a time it is now.
+    fn ts_decrby<K>(key: K, by: f64, time: Option<i64>, options: SeriesOptions) -> i64 =
+        cmd("TS.DECRBY").arg(key).arg(by).option("TIMESTAMP", time).with(options);
+    /// How many samples were deleted.
+    fn ts_del<K>(key: K, start: i64, end: i64) -> i64 = cmd("TS.DEL").arg(key).arg(start).arg(end);
+    fn ts_deleterule<A, B>(source: A, destination: B) -> () = cmd("TS.DELETERULE").arg(source).arg(destination);
+    /// The last sample's time and value.
+    fn ts_get<K>(key: K, with_latest: bool) -> Vec<(i64, f64)> = cmd("TS.GET").arg(key).flag("LATEST", with_latest);
+    fn ts_incrby<K>(key: K, by: f64, time: Option<i64>, options: SeriesOptions) -> i64 =
+        cmd("TS.INCRBY").arg(key).arg(by).option("TIMESTAMP", time).with(options);
+    fn ts_info<K>(key: K) -> BTreeMap<String, Value> = cmd("TS.INFO").arg(key);
+    /// Takes a key, a time and a value for each sample, and gives its time or why it was refused.
+    fn ts_madd<K, I>(samples: &[(K, I, f64)]) -> Vec<Result<i64>> = triples(cmd("TS.MADD"), samples);
+    /// The last sample of each series that fits all filters, such as `room=a`.
+    fn ts_mget<F>(filters: &[F], labels: Labels, with_latest: bool) -> Vec<Series> =
+        cmd("TS.MGET").flag("LATEST", with_latest).with(labels).arg("FILTER").args(filters);
+    fn ts_mrange<A, B, F>(start: A, end: B, filters: &[F], labels: Labels, options: SampleOptions) -> Vec<Series> =
+        options.add_around(cmd("TS.MRANGE").arg(start).arg(end), labels).arg("FILTER").args(filters);
+    /// Makes one series of all that have the same value for a label. `way` is as in `Buckets`.
+    fn ts_mrange_groupby<A, B, F>(
+        start: A, end: B, filters: &[F], label: &str, way: &str, options: SampleOptions
+    ) -> Vec<Series> =
+        options.add_around(cmd("TS.MRANGE").arg(start).arg(end), Labels::None).arg("FILTER").args(filters)
+            .arg("GROUPBY").arg(label).arg("REDUCE").arg(way);
+    fn ts_mrevrange<A, B, F>(start: A, end: B, filters: &[F], labels: Labels, options: SampleOptions) -> Vec<Series> =
+        options.add_around(cmd("TS.MREVRANGE").arg(start).arg(end), labels).arg("FILTER").args(filters);
+    fn ts_mrevrange_groupby<A, B, F>(
+        start: A, end: B, filters: &[F], label: &str, way: &str, options: SampleOptions
+    ) -> Vec<Series> =
+        options.add_around(cmd("TS.MREVRANGE").arg(start).arg(end), Labels::None).arg("FILTER").args(filters)
+            .arg("GROUPBY").arg(label).arg("REDUCE").arg(way);
+    /// Each time that one of the series has, and the value of each at that time. One that has none isn't a number.
+    /// `Buckets` need one way for each series.
+    fn ts_nrange<K, A, B>(keys: &[K], start: A, end: B, options: SampleOptions) -> Vec<(i64, Vec<f64>)> =
+        cmd("TS.NRANGE").counted(keys).arg(start).arg(end).with(options);
+    fn ts_nrevrange<K, A, B>(keys: &[K], start: A, end: B, options: SampleOptions) -> Vec<(i64, Vec<f64>)> =
+        cmd("TS.NREVRANGE").counted(keys).arg(start).arg(end).with(options);
+    fn ts_queryindex<F>(filters: &[F]) -> BTreeSet<String> = cmd("TS.QUERYINDEX").args(filters);
+    /// The labels of the series that fit, or the values of one label.
+    fn ts_querylabels<F>(values_of: Option<&str>, filters: &[F]) -> BTreeSet<String> =
+        labels_of(cmd("TS.QUERYLABELS"), values_of).flag("FILTER", !filters.is_empty()).args(filters);
+    /// Tuples of a time and a value, or of a time and one value for each way of `Buckets`.
+    fn ts_range[T]<K, A, B>(key: K, start: A, end: B, options: SampleOptions) -> Vec<T> =
+        cmd("TS.RANGE").arg(key).arg(start).arg(end).with(options);
+    /// The samples from a time on. With `block` it waits so many milliseconds until there are as many as the second
+    /// number.
+    fn ts_read<K, A>(key: K, start: A, block: Option<(u64, u64)>, count: Option<u64>) -> Vec<(i64, f64)> =
+        blocking(cmd("TS.READ").arg(key).arg(start), block).option("MAX_COUNT", count);
+    fn ts_revrange[T]<K, A, B>(key: K, start: A, end: B, options: SampleOptions) -> Vec<T> =
+        cmd("TS.REVRANGE").arg(key).arg(start).arg(end).with(options);
+
+    // ---- Search
+
+    fn ft_aggregate<>(index: &str, query: &str, steps: &[Step], options: AggregateOptions) -> Rows =
+        cmd("FT.AGGREGATE").arg(index).arg(query).with(steps).with(options);
+    fn ft_aliasadd<>(alias: &str, index: &str) -> () = cmd("FT.ALIASADD").arg(alias).arg(index);
+    fn ft_aliasdel<>(alias: &str) -> () = cmd("FT.ALIASDEL").arg(alias);
+    fn ft_aliaslist<>(index: &str) -> BTreeSet<String> = cmd("FT.ALIASLIST").arg(index);
+    fn ft_aliasupdate<>(alias: &str, index: &str) -> () = cmd("FT.ALIASUPDATE").arg(alias).arg(index);
+    /// Adds fields to an index.
+    fn ft_alter<>(index: &str, skips_existing: bool, fields: &[Field]) -> () =
+        cmd("FT.ALTER").arg(index).flag("SKIPINITIALSCAN", skips_existing).arg("SCHEMA").arg("ADD").with(fields);
+    fn ft_config_get<>(option: &str) -> BTreeMap<String, Option<String>> =
+        cmd("FT.CONFIG").arg("GET").arg(option);
+    fn ft_config_set<V>(option: &str, value: V) -> () = cmd("FT.CONFIG").arg("SET").arg(option).arg(value);
+    fn ft_create<>(index: &str, options: IndexOptions, fields: &[Field]) -> () =
+        cmd("FT.CREATE").arg(index).with(options).arg("SCHEMA").with(fields);
+    fn ft_cursor_del<>(index: &str, cursor: i64) -> () = cmd("FT.CURSOR").arg("DEL").arg(index).arg(cursor);
+    fn ft_cursor_read<>(index: &str, cursor: i64, count: Option<u64>) -> Rows =
+        cmd("FT.CURSOR").arg("READ").arg(index).arg(cursor).option("COUNT", count);
+    /// How many of the words are new.
+    fn ft_dictadd<V>(dictionary: &str, words: &[V]) -> i64 = cmd("FT.DICTADD").arg(dictionary).args(words);
+    fn ft_dictdel<V>(dictionary: &str, words: &[V]) -> i64 = cmd("FT.DICTDEL").arg(dictionary).args(words);
+    fn ft_dictdump<>(dictionary: &str) -> BTreeSet<String> = cmd("FT.DICTDUMP").arg(dictionary);
+    /// It can delete the keys that were indexed, too.
+    fn ft_dropindex<>(index: &str, deletes_keys: bool) -> () =
+        cmd("FT.DROPINDEX").arg(index).flag("DD", deletes_keys);
+    fn ft_explain<>(index: &str, query: &str) -> String = cmd("FT.EXPLAIN").arg(index).arg(query);
+    fn ft_explaincli<>(index: &str, query: &str) -> Vec<String> = cmd("FT.EXPLAINCLI").arg(index).arg(query);
+    /// A search by words and by vectors at once. It takes what comes behind the index, as Redis's documentation has it.
+    fn ft_hybrid<A>(index: &str, words: &[A]) -> BTreeMap<String, Value> = cmd("FT.HYBRID").arg(index).args(words);
+    fn ft_info<>(index: &str) -> BTreeMap<String, Value> = cmd("FT.INFO").arg(index);
+    /// `FT._LIST`: every index.
+    fn ft_list<>() -> BTreeSet<String> = cmd("FT._LIST");
+    /// Runs a search and says where its time went.
+    fn ft_profile_search<>(index: &str, query: &str, options: SearchOptions) -> Value =
+        cmd("FT.PROFILE").arg(index).arg("SEARCH").arg("QUERY").arg(query).with(options);
+    fn ft_profile_aggregate<>(index: &str, query: &str, steps: &[Step], options: AggregateOptions) -> Value =
+        cmd("FT.PROFILE").arg(index).arg("AGGREGATE").arg("QUERY").arg(query).with(steps).with(options);
+    fn ft_search<>(index: &str, query: &str, options: SearchOptions) -> Documents =
+        cmd("FT.SEARCH").arg(index).arg(query).arg("WITHSCORES").with(options);
+    /// Only the keys that it finds.
+    fn ft_search_nocontent<>(index: &str, query: &str, options: SearchOptions) -> Keys =
+        cmd("FT.SEARCH").arg(index).arg(query).arg("NOCONTENT").arg("WITHSCORES").with(options);
+    /// Finds words like the ones that the index doesn't have. `distance` is how many letters may differ, up to 4.
+    fn ft_spellcheck<>(index: &str, query: &str, distance: Option<u64>) -> Spellings =
+        cmd("FT.SPELLCHECK").arg(index).arg(query).option("DISTANCE", distance);
+    /// Adds a word that `ft_sugget` can complete to, and gives how many there are.
+    fn ft_sugadd<K>(key: K, text: &str, score: f64, adds_score: bool, payload: Option<&str>) -> i64 =
+        cmd("FT.SUGADD").arg(key).arg(text).arg(score).flag("INCR", adds_score).option("PAYLOAD", payload);
+    fn ft_sugdel<K>(key: K, text: &str) -> bool = cmd("FT.SUGDEL").arg(key).arg(text);
+    /// Texts that start like this, best first. A fuzzy search allows for one wrong letter.
+    fn ft_sugget<K>(key: K, start: &str, is_fuzzy: bool, count: Option<u64>) -> Vec<String> =
+        cmd("FT.SUGGET").arg(key).arg(start).flag("FUZZY", is_fuzzy).option("MAX", count);
+    /// Each text with its score and payload.
+    fn ft_sugget_withpayloads<K>(
+        key: K, start: &str, is_fuzzy: bool, count: Option<u64>
+    ) -> Vec<(String, f64, Option<String>)> =
+        cmd("FT.SUGGET").arg(key).arg(start).flag("FUZZY", is_fuzzy).arg("WITHSCORES").arg("WITHPAYLOADS")
+            .option("MAX", count);
+    fn ft_suglen<K>(key: K) -> i64 = cmd("FT.SUGLEN").arg(key);
+    /// The groups of each word that has synonyms.
+    fn ft_syndump<>(index: &str) -> BTreeMap<String, Vec<String>> = cmd("FT.SYNDUMP").arg(index);
+    /// Adds words to a group whose words all mean the same.
+    fn ft_synupdate<V>(index: &str, group: &str, skips_existing: bool, words: &[V]) -> () =
+        cmd("FT.SYNUPDATE").arg(index).arg(group).flag("SKIPINITIALSCAN", skips_existing).args(words);
+    /// Every value of a tag field.
+    fn ft_tagvals<>(index: &str, field: &str) -> BTreeSet<String> = cmd("FT.TAGVALS").arg(index).arg(field);
+}
+
+fn triples<A: Argument, B: Argument, C: Argument>(mut command: Command, items: &[(A, B, C)]) -> Command {
+    for (first, second, third) in items {
+        command = command.arg(first).arg(second).arg(third);
+    }
+    command
+}
+
+fn weighted<K: Argument>(mut command: Command, sources: &[(K, i64)]) -> Command {
+    for (key, _) in sources {
+        command = command.arg(key);
+    }
+    command = command.arg("WEIGHTS");
+    for (_, weight) in sources {
+        command = command.arg(*weight);
+    }
+    command
+}
+
+fn rule(command: Command, buckets: Buckets) -> Command {
+    let command = command.arg("AGGREGATION").arg(buckets.ways.join(",")).arg(buckets.length);
+    match buckets.align {
+        Some(time) => command.arg(time),
+        None => command,
+    }
+}
+
+fn labels_of(command: Command, values_of: Option<&str>) -> Command {
+    match values_of {
+        Some(label) => command.arg("VALUES").arg(label),
+        None => command.arg("LABELS"),
+    }
+}
+
+fn blocking(command: Command, block: Option<(u64, u64)>) -> Command {
+    match block {
+        Some((milliseconds, count)) => command.arg("BLOCK").arg(milliseconds).arg(count),
+        None => command,
+    }
+}
