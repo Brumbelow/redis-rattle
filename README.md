@@ -12,8 +12,10 @@ let greeting: Option<String> = client.get("greeting")?;
 let (a, b): (i64, i64) = pipe().incr("a").incrby("b", 5).query(&mut client)?;
 ```
 
-- Every command of Redis 7.0 is a method with the command's own name, on connections and on pipelines. `cmd` makes any
-  other, such as those of modules and of later versions.
+- Every command of Redis, up to 8.12, is a method with the command's own name, on connections and on pipelines. `cmd`
+  makes any other.
+- `ModuleCommands` has those of the modules that come with Redis 8: JSON, search, time series, Bloom and Cuckoo filters,
+  and the sketches.
 - The caller picks the type of a reply: text, bytes, numbers, lists, maps, tuples and options.
 - `Client` is one connection, by TCP or a Unix socket. It speaks RESP3, or RESP2 with a server that is too old for it.
 - `Pool` shares connections between threads.
@@ -25,6 +27,29 @@ let (a, b): (i64, i64) = pipe().incr("a").incrby("b", 5).query(&mut client)?;
 - `Cached` remembers replies until the server says that their keys have changed.
 
 [examples/tour.rt](examples/tour.rt) uses some of them.
+
+## TLS
+
+The `redis_tls` crate in [tls](tls) encrypts connections with OpenSSL. Its `Options` work for everything above.
+
+```rust
+use redis_tls::TlsOptions;
+
+let mut client = Client::connect(&redis_tls::parse("rediss://redis.example.com")?)?;
+
+// With an authority and a certificate of your own.
+let tls = TlsOptions {
+    authorities: Some("ca.crt".to_string()),
+    certificate: Some("client.crt".to_string()),
+    key: Some("client.key".to_string()),
+    ..TlsOptions::default()
+};
+let mut cluster = Cluster::connect(&tls.parse("rediss://10.0.0.1")?, vec!["10.0.0.1:6379".to_string()])?;
+```
+
+It speaks TLS 1.2 and 1.3. The server's certificate has to be from an authority that is trusted, and for the host that
+the connection goes to, or else nothing is sent. The nodes of a cluster and the servers behind a sentinel are checked by
+the addresses that those give.
 
 ## Replies stay with their commands
 
@@ -47,7 +72,7 @@ In a cluster, a command that is split between nodes is atomic on each node but n
 
 Rattle's prover checks these each time that the library is built:
 
-- Everything here is memory safe. There is no `unsafe` and no C, so a program's proof covers its whole executable.
+- Everything in `redis` is memory safe. It has no `unsafe` and no C, so a program's proof covers its whole executable.
 - `encode` writes exactly the bytes of the command that it was given, whatever its arguments hold. See
   [specs/Wire.antt](specs/Wire.antt).
 - `Ledger` numbers replies in the order of their commands, gives out no number twice, and gives none after it is
@@ -58,10 +83,13 @@ Rattle's prover checks these each time that the library is built:
 
 The rest is tested and not proved: turning a reply's bytes into a value, and the code that connects these parts.
 
+A program with `redis_tls` contains C: OpenSSL, and [tls/src/openssl.c](tls/src/openssl.c), which calls it. Its proof
+covers only the Rattle code and not the executable, and takes on trust that the C is safe. The build lists each such
+function in `build/NAME.axioms`. That C never touches a socket and gives out no pointers.
+
 ## Missing
 
-- TLS and async.
-- Methods for the commands that came after Redis 7.0, such as `hexpire`. `cmd` sends them.
+- Async.
 - The debugger of Lua scripts.
 
 ## Build
@@ -71,12 +99,17 @@ It needs x86-64 Linux and a bootstrapped checkout of Rattle. `RATTLE` is that ch
 ```sh
 RATTLE=../rattle/rattle ./build.sh                 # proves everything and builds build/tour
 RATTLE=../rattle/rattle ./build.sh my_program.rt   # the same for a program of yours
+RATTLE=../rattle/rattle ./build.sh --tls my_program.rt   # and for one that uses redis_tls
 RATTLE=../rattle/rattle tests/run.sh               # runs the checks
 ```
 
+`--tls` needs a C compiler and OpenSSL 3 with its headers, which are `libssl-dev` on Ubuntu.
+
 The first build also proves Rattle's own library, which takes about 5 minutes and 10 GB of memory. Later ones take
-about 3 minutes for this library. `--unproved` leaves the proofs out, and takes seconds.
+about 5 minutes for this library. `--unproved` leaves the proofs out, and takes seconds.
 
 `tests/run.sh` checks the client against a small stand-in for Redis that can also misbehave. If there is a
 `redis-server`, or `REDIS_SERVER` names one, it also runs every command in RESP3 and RESP2, moves a slot of a cluster
-that is in use, and fails over with and without Sentinel. Those servers are its own, on ports from 17000 on.
+that is in use, fails over with and without Sentinel, and uses TLS with right and wrong certificates. Those servers are
+its own, on ports from 17000 on. They load the modules in `REDIS_MODULES`, or else `/usr/lib/redis/modules`, if there
+are any. It passes with Redis 7.0.15 and 8.12.2.
