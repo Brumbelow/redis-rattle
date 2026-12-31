@@ -4,8 +4,8 @@
 #![dialect(Rust)]
 
 use redis::asynchronous::{
-    Cached, Client, Connection, Everything, Lock, Monitor, Pool, Pooled, Scans, Script, Subscriber, block_on,
-    join_all, sleep, timeout,
+    Cached, Client, Connection, Everything, Lock, Monitor, Pool, Pooled, Scans, Script, Shared, Subscriber,
+    block_on, join_all, sleep, timeout,
 };
 use redis::{Error, Flush, Options, Protocol, ScanOptions, Value, cmd, pipe};
 use std::collections::BTreeSet;
@@ -33,6 +33,10 @@ fn main() {
         block_on(late(&options));
         block_on(pools(&options));
         threads(&options);
+        block_on(shared(&options));
+        block_on(shared_and_dropped(&options));
+        block_on(shared_and_lost(&options));
+        shared_by_threads(&options);
         block_on(messages(&options));
         block_on(others(&options));
         println!("{protocol:?}: passed");
@@ -243,6 +247,186 @@ fn threads(options: &Options) {
             });
         }
     });
+}
+
+async fn shared(options: &Options) {
+    let shared = Shared::connect(options).await.unwrap();
+    let id = shared.client_id().await.unwrap();
+    // They are all under way at once, on one connection.
+    let asked = (0..500).map(|i: u64| shared.echo::<u64, _>(i)).collect();
+    let answers = join_all(asked).await.into_iter().map(|answer| answer.unwrap());
+    assert_eq!(answers.collect::<Vec<u64>>(), (0..500).collect::<Vec<u64>>());
+
+    let mut tasks: Vec<Task> = Vec::new();
+    for i in 0..100 {
+        let shared = &shared;
+        tasks.push(Box::pin(async move {
+            for round in 0..40 {
+                let word = format!("{i}:{round}");
+                assert_eq!(shared.echo::<String, _>(&word).await.unwrap(), word);
+                assert_eq!(shared.client_id().await.unwrap(), id);
+            }
+        }));
+    }
+    // Nothing comes between the commands of a transaction, and a pipeline's replies stay together.
+    for i in 0..20 {
+        let mut mine = shared.clone();
+        tasks.push(Box::pin(async move {
+            for _ in 0..40 {
+                let both = pipe().incr("one").incr("one").transaction_async::<(i64, i64), _>(&mut mine).await;
+                assert!(matches!(both, Ok(Some((first, second))) if second == first + 1));
+                let numbers = pipe().echo(i).echo(i + 1).echo(i + 2).query_async::<(i32, i32, i32), _>(&mut mine).await;
+                assert_eq!(numbers.unwrap(), (i, i + 1, i + 2));
+            }
+        }));
+    }
+    for i in 0..4_usize {
+        let shared = &shared;
+        tasks.push(Box::pin(async move {
+            let value: Vec<u8> = (0..6_000_000).map(|j: usize| (i + j * 7 + j / 251) as u8).collect();
+            shared.set(format!("large{i}"), &value).await.unwrap();
+            assert!(shared.get::<Vec<u8>, _>(format!("large{i}")).await.unwrap() == Some(value));
+        }));
+    }
+    join_all(tasks).await;
+    assert_eq!(shared.get("one").await.unwrap(), Some(1600));
+
+    // An error of Redis is only its own caller's.
+    let asked: Vec<Pin<Box<dyn Future<Output = bool> + Send>>> = vec![
+        Box::pin(async { shared.lpush("one", &["x"]).await.unwrap_err().code() == Some("WRONGTYPE") }),
+        Box::pin(async { shared.get("one").await.unwrap() == Some(1600) }),
+    ];
+    assert_eq!(join_all(asked).await, vec![true, true]);
+
+    // What others would notice isn't sent.
+    let mut mine = shared.clone();
+    for command in [
+        cmd("SELECT").arg(1),
+        cmd("MULTI"),
+        cmd("WATCH").arg("a"),
+        cmd("CLIENT").arg("SETNAME").arg("a"),
+        cmd("SUBSCRIBE").arg("a"),
+        cmd("BLPOP").arg("a").arg(1),
+        cmd("XREAD").arg("BLOCK").arg(0),
+        cmd("WAIT").arg(1).arg(0),
+    ] {
+        assert!(matches!(mine.command(&command).await, Err(Error::Refused(_))));
+    }
+    assert!(matches!(shared.watch(&["a"]).await, Err(Error::Refused(_))));
+    assert_eq!(pipe().execute_async(&mut mine).await.unwrap(), vec![]);
+
+    let script = Script::load(&mut mine, "return ARGV[1] + 1").await.unwrap();
+    assert_eq!(script.run::<i64, _, _, _>(&mut mine, &["k"], &[4]).await.unwrap(), 5);
+    let lock = Lock::acquire(&mut mine, "lock", SECOND, Duration::ZERO).await.unwrap().unwrap();
+    assert!(lock.release(&mut mine).await.unwrap());
+
+    // The last clone takes the connection with it.
+    let mut other = Client::connect(options).await.unwrap();
+    let count = async |other: &mut Client| {
+        let clients: String = other.query(&cmd("CLIENT").arg("LIST")).await.unwrap();
+        clients.lines().filter(|line| line.starts_with(&format!("id={id} "))).count()
+    };
+    drop(shared);
+    assert_eq!(count(&mut other).await, 1);
+    drop(mine);
+    let start = Instant::now();
+    while count(&mut other).await > 0 {
+        assert!(start.elapsed() < SECOND * 5);
+        sleep(SECOND / 100).await;
+    }
+    other.flushall(Flush::Now).await.unwrap();
+}
+
+/// A reply whose caller has gone reaches nobody, and the others go on.
+async fn shared_and_dropped(options: &Options) {
+    let shared = Shared::connect(options).await.unwrap();
+    let id = shared.client_id().await.unwrap();
+    let (answered, given_up) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    let mut tasks: Vec<Task> = Vec::new();
+    for i in 0..32_u64 {
+        let (shared, answered, given_up) = (&shared, &answered, &given_up);
+        tasks.push(Box::pin(async move {
+            for round in 0..200_u64 {
+                let word = format!("{i}:{round}");
+                // One in four has no limit, and must never fail.
+                if (i + round) % 4 == 0 {
+                    assert_eq!(shared.echo::<String, _>(&word).await.unwrap(), word);
+                    continue;
+                }
+                let patience = Duration::from_micros((i * 151 + round * 67) % 700);
+                match timeout(patience, shared.echo::<String, _>(&word)).await {
+                    Some(answer) => {
+                        assert_eq!(answer.unwrap(), word);
+                        answered.fetch_add(1, Ordering::Relaxed);
+                    }
+                    None => {
+                        given_up.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+        }));
+    }
+    join_all(tasks).await;
+    let (answered, given_up) = (answered.into_inner(), given_up.into_inner());
+    assert!(answered > 100 && given_up > 100, "{answered} answered, {given_up} given up");
+    assert_eq!(shared.client_id().await.unwrap(), id);
+}
+
+/// When the connection fails, whoever waits is told, and the next command gets a new one.
+async fn shared_and_lost(options: &Options) {
+    let shared = Shared::connect(&Options { timeout: Some(SECOND * 2 / 5), ..options.clone() }).await.unwrap();
+    let id = shared.client_id().await.unwrap();
+    let mut other = Client::connect(options).await.unwrap();
+    let kill = redis::KillOptions { id: Some(id), ..Default::default() };
+    other.client_kill(kill).await.unwrap();
+    // Nobody waited, so nobody needs to notice.
+    sleep(SECOND / 20).await;
+    let next = shared.client_id().await.unwrap();
+    assert_ne!(next, id);
+
+    // The server is held up. New commands keep coming, but don't put off the end.
+    let start = Instant::now();
+    let failures = AtomicUsize::new(0);
+    let mut tasks: Vec<Task> = vec![Box::pin(async {
+        let slept = shared.debug(&["SLEEP", "1"]).await;
+        assert!(matches!(slept, Err(Error::Io(error)) if error.kind() == ErrorKind::TimedOut));
+        assert!(start.elapsed() < SECOND * 9 / 10);
+    })];
+    for i in 0..6 {
+        let (shared, failures) = (&shared, &failures);
+        tasks.push(Box::pin(async move {
+            sleep(SECOND * (i + 1) / 20).await;
+            match shared.ping().await {
+                Err(Error::Io(_)) => failures.fetch_add(1, Ordering::Relaxed),
+                outcome => panic!("{outcome:?}"),
+            };
+        }));
+    }
+    join_all(tasks).await;
+    assert_eq!(failures.into_inner(), 6);
+    other.ping().await.unwrap();
+    assert_ne!(shared.client_id().await.unwrap(), next);
+
+    let nobody = Shared::connect(&Options::new("127.0.0.1:1")).await;
+    assert!(matches!(nobody, Err(Error::Io(_))));
+}
+
+fn shared_by_threads(options: &Options) {
+    let shared = block_on(Shared::connect(options)).unwrap();
+    thread::scope(|scope| {
+        for i in 0..8 {
+            let shared = shared.clone();
+            scope.spawn(move || {
+                for round in 0..300 {
+                    let word = format!("{i}:{round}");
+                    assert_eq!(block_on(shared.echo::<String, _>(&word)).unwrap(), word);
+                }
+            });
+        }
+    });
+    // A command doesn't borrow the connection.
+    let asked = { block_on(Shared::connect(options)).unwrap().echo::<i64, _>(7) };
+    assert_eq!(thread::spawn(move || block_on(asked)).join().unwrap().unwrap(), 7);
 }
 
 async fn messages(options: &Options) {

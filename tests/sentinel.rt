@@ -58,6 +58,9 @@ fn main() {
         later_pool.get(SECOND).await.unwrap().ping().await.unwrap();
     });
 
+    let shared = block_on(asynchronous::Shared::of_master(later.clone(), "main", plain.clone())).unwrap();
+    assert_eq!(block_on(shared.get("found")).unwrap(), Some(2));
+
     until("a failover starts", || c.sentinel_failover("main").is_ok());
     until("the replica is the master", || {
         matches!(sentinel.master_address("main"), Ok((_, port)) if port == ports[1])
@@ -78,6 +81,10 @@ fn main() {
             }
         });
         master.get("found").unwrap() == Some(4)
+    });
+    until("the shared connection follows", || {
+        let _ = block_on(shared.set("found", "5"));
+        master.get("found").unwrap() == Some(5)
     });
     println!("a failover passed");
 

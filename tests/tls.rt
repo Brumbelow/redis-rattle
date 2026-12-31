@@ -143,7 +143,7 @@ fn works(options: &Options) {
 }
 
 async fn works_later(options: &Options) {
-    use redis::asynchronous::{Cached, Client, Pool, Subscriber, join_all, sleep, timeout};
+    use redis::asynchronous::{Cached, Client, Pool, Shared, Subscriber, join_all, sleep, timeout};
     let mut c = Client::connect(options).await.unwrap();
     for size in [0, 1, 16_383, 16_384, 16_385, 100_000, 20_000_000] {
         let value: Vec<u8> = (0..size).map(|i: usize| (i * 7 + i / 251) as u8).collect();
@@ -167,6 +167,22 @@ async fn works_later(options: &Options) {
             };
             timeout(Duration::from_micros((i * 151 + round * 67) % 9000), asks).await;
         }
+    });
+    join_all(callers.collect()).await;
+
+    let shared = &Shared::connect(options).await.unwrap();
+    let callers = (0..50_u64).map(|i| async move {
+        for round in 0..40_u64 {
+            let word = format!("{i}:{round}");
+            match timeout(Duration::from_micros((i * 151 + round * 67) % 9000), shared.echo::<String, _>(&word)).await {
+                Some(answer) => assert_eq!(answer.unwrap(), word),
+                None => assert_eq!(shared.echo::<String, _>(&word).await.unwrap(), word),
+            }
+        }
+        // Several records, and more than the socket takes at once.
+        let value = vec![i as u8; 1_000_000];
+        shared.set(format!("shared{i}"), &value).await.unwrap();
+        assert!(shared.get::<Vec<u8>, _>(format!("shared{i}")).await.unwrap() == Some(value));
     });
     join_all(callers.collect()).await;
 
