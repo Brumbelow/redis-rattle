@@ -41,8 +41,11 @@ Rattle's prover checks these each time that the library is built:
   [specs/Wire.antt](specs/Wire.antt).
 - `Ledger` numbers replies in the order of their commands, gives out no number twice, and gives none after it is
   closed.
+- `Scanner` finds the exact end of a reply, however its bytes are split between reads and whatever comes after them. It
+  never waits for more once the whole reply is there, and never refuses a valid one of up to 2^40 bytes. See
+  [specs/Reply.antt](specs/Reply.antt).
 
-The rest is tested and not proved: finding where a reply ends, reading it, and the code that connects these parts.
+The rest is tested and not proved: turning a reply's bytes into a value, and the code that connects these parts.
 
 ## Missing
 
