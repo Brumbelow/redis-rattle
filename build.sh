@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Proves the library and a program that uses it, and builds that: build/tour, or build/NAME for the .rt file that it is
+# Proves the library and programs that use it, and builds those: build/tour, or build/NAME for each .rt file that it is
 # given. With --unproved it leaves the proofs out.
 # RATTLE is the `rattle` folder of a bootstrapped checkout of Rattle. The proofs of its library are made once, and
 # kept in RATTLE_PROOFS.
@@ -16,9 +16,10 @@ if [ "${1:-}" = --unproved ]; then
   proved=
   shift
 fi
-program=${1:-examples/tour.rt}
-name=$(basename "$program" .rt)
-[ $# -le 1 ] && [ -f "$program" ] || { echo "usage: build.sh [--unproved] [PROGRAM.rt]" >&2; exit 64; }
+[ $# -gt 0 ] || set -- examples/tour.rt
+for program; do
+  [ -f "$program" ] || { echo "usage: build.sh [--unproved] [PROGRAM.rt..]" >&2; exit 64; }
+done
 
 export LC_ALL=C
 mkdir -p build
@@ -46,14 +47,20 @@ with_redis=("${below[@]}" --interface build/redis.rti --codegen-interface build/
 
 step interface redis build/redis.rti --codegen-output build/redis.rtc "${below[@]}" src/lib.rt
 step bodies redis build/redis.rtb "${below[@]}" src/lib.rt
-step bodies "$name" "build/$name.rtb" "${with_redis[@]}" "$program"
+for program; do
+  name=$(basename "$program" .rt)
+  step bodies "$name" "build/$name.rtb" "${with_redis[@]}" "$program"
+done
 
 if [ ! "$proved" ]; then
   step object redis build/redis.rto -O3 build/redis.rtb "${bodies[@]}"
-  step object "$name" "build/$name.rto" -O3 "build/$name.rtb" build/redis.rtb "${bodies[@]}"
-  step link "$name" "build/$name" --unproved "${objects[@]}" build/redis.rto "build/$name.rto"
-  chmod +x "build/$name"
-  echo "built build/$name, unproved"
+  for program; do
+    name=$(basename "$program" .rt)
+    step object "$name" "build/$name.rto" -O3 "build/$name.rtb" build/redis.rtb "${bodies[@]}"
+    step link "$name" "build/$name" --unproved "${objects[@]}" build/redis.rto "build/$name.rto"
+    chmod +x "build/$name"
+    echo "built build/$name, unproved"
+  done
   exit
 fi
 
@@ -142,10 +149,14 @@ step contracts redis build/redis.contracts "${options[@]}" "${below[@]}" "${spec
 options+=(--contracts build/redis.contracts)
 mapfile -t answers < <(antt --antt proofs)
 step theorem redis build/redis.theorem "${options[@]}" "${below[@]}" "${answers[@]}" --untracked src/lib.rt
-step theorem "$name" "build/$name.theorem" "${options[@]}" "${with_redis[@]}" --untracked "$program"
 
 mapfile -t theorems < <(printf "$proofs/%s.theorem\n" "${crates[@]}")
-mapfile -t options < <(cat "$proofs/linux.options"; printf -- '--bodies\n%s\n' "${bodies[@]}" build/redis.rtb "build/$name.rtb")
-step verdict "$name" "build/$name" -O3 "${options[@]}" "${theorems[@]}" build/redis.theorem "build/$name.theorem"
-chmod +x "build/$name"
-echo "proved and built build/$name"
+mapfile -t linux < <(cat "$proofs/linux.options"; printf -- '--bodies\n%s\n' "${bodies[@]}" build/redis.rtb)
+for program; do
+  name=$(basename "$program" .rt)
+  step theorem "$name" "build/$name.theorem" "${options[@]}" "${with_redis[@]}" --untracked "$program"
+  step verdict "$name" "build/$name" -O3 "${linux[@]}" --bodies "build/$name.rtb" "${theorems[@]}" \
+    build/redis.theorem "build/$name.theorem"
+  chmod +x "build/$name"
+  echo "proved and built build/$name"
+done
