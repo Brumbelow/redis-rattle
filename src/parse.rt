@@ -3,7 +3,7 @@
 #![dialect(Rust)]
 
 use crate::error::{Error, Result};
-use crate::scan::{Length, Shape, length, shape};
+use crate::scan::{Header, header};
 use crate::value::Value;
 
 /// How deep values may nest. Each level takes some of the stack.
@@ -30,35 +30,22 @@ impl<'a> Reader<'a> {
             return Err(Error::Protocol("values nest too deep"));
         }
         let line = self.line()?;
-        if line.is_empty() {
-            return Err(Error::Protocol("an empty line"));
-        }
-        let kind = line[0];
-        let rest = &line[1..];
-        match shape(kind) {
-            Shape::Line => single(kind, rest),
-            Shape::Unknown => Err(Error::Protocol("an unknown type")),
-            Shape::Bytes => match length(rest) {
-                Some(Length::Null) if kind == b'$' => Ok(Value::Null),
-                Some(Length::Count(count)) => {
-                    let bytes = self.bytes(count as usize)?;
-                    counted(kind, bytes)
-                }
-                _ => Err(Error::Protocol("a bad length")),
-            },
-            Shape::Values(_) => match length(rest) {
-                Some(Length::Null) if kind == b'*' => Ok(Value::Null),
-                Some(Length::Count(count)) => self.values(kind, count, depth + 1),
-                _ => Err(Error::Protocol("a bad length")),
-            },
+        match header(line) {
+            Header::Single => single(line),
+            Header::Bytes(count) => {
+                let bytes = self.bytes(count as usize)?;
+                counted(line[0], bytes)
+            }
+            Header::Values(count) => self.values(line[0], count, depth + 1),
+            Header::Invalid => Err(Error::Protocol("a bad first line")),
         }
     }
 
     fn values(&mut self, kind: u8, count: u64, depth: usize) -> Result<Value> {
         match kind {
-            b'%' => Ok(Value::Map(self.pairs(count, depth)?)),
+            b'%' => Ok(Value::Map(self.pairs(count / 2, depth)?)),
             b'|' => {
-                let facts = self.pairs(count, depth)?;
+                let facts = self.pairs(count / 2, depth)?;
                 Ok(Value::Attributed(facts, Box::new(self.value(depth)?)))
             }
             b'~' => Ok(Value::Set(self.items(count, depth)?)),
@@ -116,7 +103,9 @@ impl<'a> Reader<'a> {
     }
 }
 
-fn single(kind: u8, rest: &[u8]) -> Result<Value> {
+fn single(line: &[u8]) -> Result<Value> {
+    let kind = line[0];
+    let rest = &line[1..];
     if kind == b'-' {
         return Ok(Value::Error(String::from_utf8_lossy(rest).into_owned()));
     }
@@ -137,6 +126,7 @@ fn single(kind: u8, rest: &[u8]) -> Result<Value> {
         b'#' if text == "t" => Ok(Value::Boolean(true)),
         b'#' if text == "f" => Ok(Value::Boolean(false)),
         b'_' if text.is_empty() => Ok(Value::Null),
+        b'$' | b'*' => Ok(Value::Null),
         b'(' if is_whole_number(rest) => Ok(Value::BigNumber(text.to_string())),
         _ => Err(Error::Protocol("a bad value")),
     }

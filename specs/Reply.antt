@@ -1,0 +1,72 @@
+-- Replies in RESP3, as a reader meets them: a value, and then the values inside it.
+
+from Prim.Native.Nat use suc, ℕ, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.redis.types use scan-Step
+from native.Bool use eqb
+from native.List use length, take
+from std.Bool use Bool, cond, false, true, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌≢◌, ◌⊎◌
+from std.Path use ◌≡◌
+pub from Rattle.core.specs.Numbers.Decimal use of_natural
+
+abbrev pub most : ℕ
+most = 2 ^ 40
+
+abbrev pub OneLine : List ℕ → Type 0
+OneLine [] = Unit {0}
+OneLine (byte ∷ rest) = (byte ≢ 10) × OneLine rest
+
+-- ---- What the first byte says
+
+-- `+-:_#,(`
+abbrev pub is_single : ℕ → Bool
+is_single kind =
+    eqb kind 43 || (eqb kind 45 || (eqb kind 58 || (eqb kind 95 || (eqb kind 35 || (eqb kind 44 || eqb kind 40)))))
+
+-- `$!=`
+abbrev pub is_bytes : ℕ → Bool
+is_bytes kind = eqb kind 36 || (eqb kind 33 || eqb kind 61)
+
+-- `*~>%|`
+abbrev pub is_values : ℕ → Bool
+is_values kind = eqb kind 42 || (eqb kind 126 || (eqb kind 62 || (eqb kind 37 || eqb kind 124)))
+
+-- A map's count is of pairs, and an attribute is followed by the value that it describes.
+abbrev pub following : (kind count : ℕ) → ℕ
+following kind count = cond (eqb kind 124) (2 * count + 1) (cond (eqb kind 37) (2 * count) count)
+
+abbrev pub IsSingle : List ℕ → Type 0
+IsSingle line =
+    ((kind : ℕ) × (text : List ℕ) × (line ≡ kind ∷ text) × (is_single kind ≡ true) × OneLine text)
+    ⊎ ((line ≡ [ 36, 45, 49 ]) ⊎ (line ≡ [ 42, 45, 49 ]))
+
+-- ---- `Values n bytes`: the bytes are exactly `n` values. Each line ends in CR LF, which is 13 and 10.
+
+pub data Values : ℕ → List ℕ → Type 0 where
+  nothing : Values 0 []
+  single : (n : ℕ) (line rest : List ℕ) → IsSingle line → Values n rest → Values (suc n) (line ++ 13 ∷ 10 ∷ rest)
+  bytes : (n kind : ℕ) (content rest : List ℕ)
+      → is_bytes kind ≡ true
+      → Values n rest
+      → Values (suc n) ((kind ∷ of_natural (length content)) ++ 13 ∷ 10 ∷ (content ++ 13 ∷ 10 ∷ rest))
+  values : (n kind count : ℕ) (rest : List ℕ)
+      → is_values kind ≡ true
+      → Values (following kind count + n) rest
+      → Values (suc n) ((kind ∷ of_natural count) ++ 13 ∷ 10 ∷ rest)
+
+-- ---- Where a scanner is
+
+-- `pending` values of the frame are still to come, from `start` on. Of what was seen after `start`, the first
+-- `searched` bytes have no line feed.
+abbrev pub Within : (start searched pending : ℕ) (frame seen : List ℕ) → Type 0
+Within start searched pending frame seen =
+    (front rest : List ℕ) × (frame ≡ front ++ rest) × (length front ≡ start) × Values pending rest
+    × (ahead : List ℕ) × (seen ≡ front ++ ahead) × (searched ≤ length ahead) × OneLine (take searched ahead)
+
+abbrev pub Stepped : (n : ℕ) (rest input : List ℕ) → scan-Step → Type 0
+Stepped n rest input (scan-Step.Read size more) =
+    (later : List ℕ) × (rest ≡ take size input ++ later) × Values (more + n) later
+Stepped n rest input (scan-Step.More searched) =
+    (length input < length rest) × (searched ≤ length input) × OneLine (take searched input)
+Stepped _ _ _ scan-Step.Invalid = ⊥

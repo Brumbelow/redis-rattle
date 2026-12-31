@@ -1,7 +1,12 @@
 //! Finds where a reply ends, however its bytes are split between reads.
 
-#![dialect(Rust)]
+#![dialect(Rattle)]
 
+ghost { use Rattle.redis.specs.Reply as reply };
+ghost { from native.List use get_or };
+ghost { from Prim.Native.Nat use suc };
+
+#[derive(Drop)]
 pub enum Scan {
     /// The reply takes this many bytes.
     Whole(usize),
@@ -10,136 +15,234 @@ pub enum Scan {
 }
 
 /// It keeps its place, so a long reply is looked at once.
+#[derive(Drop)]
 pub struct Scanner {
-    /// Where the next value's line starts.
+    /// Where the next value starts.
     start: usize,
-    /// How far that line has been searched for its end.
+    /// How far that value's line has been searched for its end.
     searched: usize,
     /// How many values are still to come.
     pending: u64,
+    ghost bounded: { pending ≤ reply.most },
 }
 
 impl Scanner {
-    pub fn new() -> Scanner {
+    #[total]
+    pub fn new() -> Scanner
+        ensures {
+            (frame : List ℕ) → reply.Values 1 frame
+            → reply.Within result.start result.searched result.pending frame []
+        }
+    {
         Scanner { start: 0, searched: 0, pending: 1 }
     }
 
     /// Goes on through `input`, which starts with what earlier calls saw.
-    pub fn scan(&mut self, input: &[u8]) -> Scan {
+    #[total]
+    pub fn scan(&mut self, input: &[u8]) -> Scan
+        ensures {
+            (frame seen tail future : List ℕ)
+            → reply.Within self.old.start self.old.searched self.old.pending frame seen
+            → (input.now ++ future ≡ frame ++ tail) → length frame ≤ reply.most
+            → (more : List ℕ) → (input.now ≡ seen ++ more)
+            → elim result [
+                types.scan-Scan.Whole size ↦ size ≡ length frame
+              | types.scan-Scan.More ↦
+                  (length input.now < length frame)
+                  × reply.Within self.new.start self.new.searched self.new.pending frame input.now
+              | types.scan-Scan.Invalid ↦ ⊥ ]
+        }
+    {
         while self.pending > 0 {
-            if self.start >= input.len() {
+            if self.start > input.len() {
                 return Scan::More;
             }
-            let end = match self.line_end(input) {
-                Some(end) => end,
-                None => return Scan::More,
-            };
-            if end == self.start || input[end - 1] != b'\r' {
-                return Scan::Invalid;
-            }
-            let kind = input[self.start];
-            let next = end + 1;
-            let mut after = next;
-            match shape(kind) {
-                Shape::Line => self.pending -= 1,
-                Shape::Bytes | Shape::Values(_) => {
-                    let count = match length(&input[self.start + 1..end - 1]) {
-                        Some(Length::Null) if is_nullable(kind) => {
-                            self.pending -= 1;
-                            self.start = next;
-                            self.searched = next;
-                            continue;
-                        }
-                        Some(Length::Count(count)) => count,
-                        _ => return Scan::Invalid,
-                    };
-                    if let Shape::Values(each) = shape(kind) {
-                        // An attribute comes before the value that it describes.
-                        let own = if kind == b'|' { 0 } else { 1 };
-                        self.pending = self.pending - own + count * each;
-                    } else {
-                        after = next + count as usize + 2;
-                        if after > input.len() {
-                            return Scan::More;
-                        }
-                        if input[after - 2] != b'\r' || input[after - 1] != b'\n' {
-                            return Scan::Invalid;
-                        }
-                        self.pending -= 1;
+            match step(&input[self.start..], self.searched) {
+                Step::Read(size, more) => {
+                    if more > MOST - (self.pending - 1) {
+                        return Scan::Invalid;
                     }
+                    self.pending = self.pending - 1 + more;
+                    self.start += size;
+                    self.searched = 0;
                 }
-                Shape::Unknown => return Scan::Invalid,
+                Step::More(searched) => {
+                    self.searched = searched;
+                    return Scan::More;
+                }
+                Step::Invalid => return Scan::Invalid,
             }
-            if self.pending > MOST_VALUES {
-                return Scan::Invalid;
-            }
-            self.start = after;
-            self.searched = after;
         }
         Scan::Whole(self.start)
     }
+}
 
-    fn line_end(&mut self, input: &[u8]) -> Option<usize> {
-        let mut i = self.searched.max(self.start);
-        while i < input.len() {
-            if input[i] == b'\n' {
-                self.searched = i;
-                return Some(i);
-            }
-            i += 1;
+/// No reply has more values or bytes than this.
+const MOST: u64 = 1 << 40;
+
+enum Step {
+    /// The value's own part takes this many bytes, and this many values make up the rest of it.
+    Read(usize, u64),
+    /// How far the line has been searched.
+    More(usize),
+    Invalid,
+}
+
+/// Reads one value up to its first item, from its start. The line is known not to end before `searched`.
+#[total]
+fn step(input: &[u8], searched: usize) -> Step
+    ensures {
+        (n : ℕ) (rest tail future : List ℕ)
+        → reply.Values (suc n) rest → (input.now ++ future ≡ rest ++ tail) → length rest ≤ reply.most
+        → reply.OneLine (take searched input.now)
+        → reply.Stepped n rest input.now result
+    }
+    ensures reads { (size more : ℕ) → result ≡ types.scan-Step.Read size more → (0 < size) × (size ≤ length input.now) }
+{
+    let end = match line_end(input, searched) {
+        Some(end) => end,
+        None => return Step::More(input.len()),
+    };
+    if end < 1 || input[end - 1] != b'\r' {
+        return Step::Invalid;
+    }
+    match header(&input[..end - 1]) {
+        Header::Single => return Step::Read(end + 1, 0),
+        Header::Values(more) => return Step::Read(end + 1, more),
+        Header::Bytes(count) => return counted(input, end, count),
+        Header::Invalid => return Step::Invalid,
+    }
+}
+
+/// Reads `count` bytes and a CR LF, from behind the line feed at `end`.
+#[total]
+fn counted(input: &[u8], end: usize, count: u64) -> Step
+    requires { (end < length input.now) × (count ≤ reply.most) }
+    ensures {
+        (content after future : List ℕ)
+        → drop (suc end) input.now ++ future ≡ content ++ 13 ∷ 10 ∷ after → count ≡ length content
+        → ((result ≡ types.scan-Step.Read (end + count + 3) 0)
+            × (take (end + count + 3) input.now ≡ take (suc end) input.now ++ (content ++ [ 13, 10 ])))
+          ⊎ ((result ≡ types.scan-Step.More end) × (length input.now < end + count + 3))
+    }
+    ensures reads { (size more : ℕ) → result ≡ types.scan-Step.Read size more → (0 < size) × (size ≤ length input.now) }
+{
+    if ((input.len() - end) as u64) < count + 3 {
+        return Step::More(end);
+    }
+    let after = end + 1 + count as usize;
+    if input[after] != b'\r' || input[after + 1] != b'\n' {
+        return Step::Invalid;
+    }
+    Step::Read(after + 2, 0)
+}
+
+/// The index of the first line feed that isn't before `from`.
+#[total]
+fn line_end(input: &[u8], from: usize) -> Option<usize>
+    ensures found {
+        (i : ℕ) → result ≡ Some i
+        → (i < length input.now) × (get_or input.now i 0 ≡ 10)
+          × (reply.OneLine (take from input.now) → reply.OneLine (take i input.now))
+    }
+    ensures missing {
+        result ≡ None → reply.OneLine (take from input.now) → reply.OneLine input.now
+    }
+{
+    let mut i = from;
+    while i < input.len() {
+        if input[i] == b'\n' {
+            return Some(i);
         }
-        self.searched = i;
-        None
+        i += 1;
     }
+    None
 }
 
-/// More values or bytes than any reply has. It keeps the sums above far from overflow.
-const MOST_VALUES: u64 = 1 << 40;
-
-pub(crate) enum Shape {
-    Line,
-    Bytes,
-    /// Each counted item is this many values.
+/// What a value's first line says.
+pub(crate) enum Header {
+    /// The line is the whole value.
+    Single,
+    /// This many bytes follow, and then CR LF.
+    Bytes(u64),
+    /// This many values follow.
     Values(u64),
-    Unknown,
+    Invalid,
 }
 
-pub(crate) fn shape(kind: u8) -> Shape {
-    match kind {
-        b'+' | b'-' | b':' | b'_' | b'#' | b',' | b'(' => Shape::Line,
-        b'$' | b'!' | b'=' => Shape::Bytes,
-        b'*' | b'~' | b'>' => Shape::Values(1),
-        b'%' | b'|' => Shape::Values(2),
-        _ => Shape::Unknown,
+#[total]
+pub(crate) fn header(line: &[u8]) -> Header
+    ensures single { reply.IsSingle line.now → result ≡ types.scan-Header.Single }
+    ensures bytes {
+        (kind count : ℕ) → line.now ≡ kind ∷ reply.of_natural count → count ≤ reply.most
+        → reply.is_bytes kind ≡ true → result ≡ types.scan-Header.Bytes count
     }
-}
-
-/// RESP2's nulls. Redis still sends them from scripts and to old clients.
-pub(crate) fn is_nullable(kind: u8) -> bool {
-    kind == b'$' || kind == b'*'
-}
-
-pub(crate) enum Length {
-    Null,
-    Count(u64),
-}
-
-pub(crate) fn length(text: &[u8]) -> Option<Length> {
-    if text == b"-1" {
-        return Some(Length::Null);
+    ensures values {
+        (kind count : ℕ) → line.now ≡ kind ∷ reply.of_natural count → count ≤ reply.most
+        → reply.is_values kind ≡ true → result ≡ types.scan-Header.Values (reply.following kind count)
     }
-    if text.is_empty() || text.len() > 13 {
+    ensures small {
+        (count : ℕ) → result ≡ types.scan-Header.Bytes count → count ≤ reply.most
+    }
+{
+    if line.is_empty() {
+        return Header::Invalid;
+    }
+    let kind = line[0];
+    if is_single(kind) {
+        return Header::Single;
+    }
+    // RESP2's nulls, which Redis still sends to old clients
+    if (kind == b'$' || kind == b'*') && line.len() == 3 && line[1] == b'-' && line[2] == b'1' {
+        return Header::Single;
+    }
+    let count = match number(&line[1..]) {
+        Some(count) => count,
+        None => return Header::Invalid,
+    };
+    if kind == b'$' || kind == b'!' || kind == b'=' {
+        return Header::Bytes(count);
+    }
+    if kind == b'*' || kind == b'~' || kind == b'>' {
+        return Header::Values(count);
+    }
+    if kind == b'%' {
+        return Header::Values(2 * count);
+    }
+    if kind == b'|' {
+        // The value that the attribute describes comes last.
+        return Header::Values(2 * count + 1);
+    }
+    Header::Invalid
+}
+
+#[total]
+fn is_single(kind: u8) -> bool
+    ensures { result ≡ reply.is_single kind }
+{
+    kind == b'+' || kind == b'-' || kind == b':' || kind == b'_' || kind == b'#' || kind == b',' || kind == b'('
+}
+
+#[total]
+fn number(text: &[u8]) -> Option<u64>
+    ensures { (count : ℕ) → text.now ≡ reply.of_natural count → count ≤ reply.most → result ≡ Some count }
+    ensures small { (count : ℕ) → result ≡ Some count → count ≤ reply.most }
+{
+    if text.is_empty() {
         return None;
     }
     let mut count = 0;
-    for &byte in text {
-        if !(b'0'..=b'9').contains(&byte) {
+    let mut i = 0;
+    while i < text.len() {
+        let byte = text[i];
+        if byte < b'0' || byte > b'9' {
             return None;
         }
         count = count * 10 + (byte - b'0') as u64;
+        if count > MOST {
+            return None;
+        }
+        i += 1;
     }
-    if count > MOST_VALUES {
-        return None;
-    }
-    Some(Length::Count(count))
+    Some(count)
 }
