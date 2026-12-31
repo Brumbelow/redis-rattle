@@ -39,6 +39,8 @@ before they are sent.
 
 After an `Error::Io` the command may or may not have run. The client never sends it again.
 
+Redis copies writes to replicas afterwards, so a failover can lose some that it had confirmed.
+
 In a cluster, a command that is split between nodes is atomic on each node but not as a whole. `msetnx` is never split.
 
 ## What is proved
