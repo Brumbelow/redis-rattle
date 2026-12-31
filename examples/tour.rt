@@ -1,0 +1,59 @@
+//! A short tour. Give it a URL, or it uses redis://localhost.
+
+#![dialect(Rust)]
+
+use redis::{Client, Command, Error, Expiry, Options, Pool, Subscriber};
+use std::time::Duration;
+
+fn main() {
+    let url = std::env::args().nth(1).unwrap_or_else(|| "redis://localhost".to_string());
+    if let Err(error) = tour(&url) {
+        eprintln!("{error}");
+        std::process::exit(1);
+    }
+}
+
+fn tour(url: &str) -> redis::Result<()> {
+    let options = Options::parse(url)?;
+    let mut client = Client::connect(&options)?;
+
+    client.set_with("tour:greeting", "hello", Expiry::After(Duration::from_secs(60)))?;
+    let greeting: String = client.query(&Command::new("GET").arg("tour:greeting"))?;
+    println!("{greeting}, for {:?}", client.time_to_live("tour:greeting")?.is_some());
+
+    client.delete(&["tour:count", "tour:user"])?;
+    let replies = client.pipeline(&[
+        Command::new("INCR").arg("tour:count"),
+        Command::new("INCR").arg("tour:count"),
+        Command::new("LPUSH").arg("tour:count").arg("not a list"),
+    ])?;
+    println!("{replies:?}");
+
+    client.hash_set("tour:user", &[("name", "Ada"), ("born", "1815")])?;
+    for (field, value) in client.hash_all("tour:user")? {
+        println!("{} = {}", String::from_utf8_lossy(&field), String::from_utf8_lossy(&value));
+    }
+
+    // Counts up by hand, and only if nobody else did so meanwhile.
+    client.watch(&["tour:count"])?;
+    let count: i64 = client.query(&Command::new("GET").arg("tour:count"))?;
+    match client.transaction(&[Command::new("SET").arg("tour:count").arg(count + 1)])? {
+        Some(_) => println!("count is {}", count + 1),
+        None => println!("somebody else changed it"),
+    }
+
+    match client.increment("tour:greeting", 1) {
+        Err(Error::Redis(message)) => println!("refused: {message}"),
+        other => println!("{other:?}"),
+    }
+
+    let mut subscriber = Subscriber::connect(&options)?;
+    subscriber.subscribe(&["tour:news"])?;
+    let pool = Pool::new(options, 4);
+    pool.get(Duration::from_secs(1))?.publish("tour:news", "it works")?;
+    let message = subscriber.next()?;
+    println!("{}: {}", String::from_utf8_lossy(&message.channel), String::from_utf8_lossy(&message.payload));
+
+    client.delete(&["tour:greeting", "tour:count", "tour:user"])?;
+    Ok(())
+}
