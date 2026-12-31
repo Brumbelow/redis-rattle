@@ -2,9 +2,10 @@
 
 #![dialect(Rust)]
 
-use redis::asynchronous::{self, block_on};
+use redis::asynchronous::{self, block_on, join_all, timeout};
 use redis::*;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 use waited::Waited;
@@ -21,6 +22,10 @@ trait Whole: Connection {
     fn read_from_replicas(&mut self, is_on: bool);
     fn ask_node(&mut self, address: &str, command: &Command) -> Result<Value>;
     fn scan_nodes(&mut self, options: ScanOptions) -> Vec<String>;
+
+    fn can_watch(&self) -> bool {
+        true
+    }
 }
 
 impl Whole for Cluster {
@@ -75,6 +80,37 @@ impl Whole for Waited<asynchronous::Cluster> {
     }
 }
 
+impl Whole for Waited<asynchronous::SharedCluster> {
+    fn masters(&self) -> Vec<String> {
+        self.0.masters()
+    }
+
+    fn replicas(&self) -> Vec<String> {
+        self.0.replicas()
+    }
+
+    fn master_of(&self, key: &str) -> Option<String> {
+        self.0.master_of(key)
+    }
+
+    fn read_from_replicas(&mut self, is_on: bool) {
+        self.0.read_from_replicas(is_on)
+    }
+
+    fn ask_node(&mut self, address: &str, command: &Command) -> Result<Value> {
+        let mut node = self.0.node(address)?;
+        block_on(asynchronous::Connection::command(&mut node, command))
+    }
+
+    fn scan_nodes(&mut self, options: ScanOptions) -> Vec<String> {
+        block_on(self.0.scan_all(options)).unwrap()
+    }
+
+    fn can_watch(&self) -> bool {
+        false
+    }
+}
+
 struct Node {
     client: Client,
     id: String,
@@ -101,14 +137,28 @@ fn main() {
     grouped(&mut later);
     block_on(messages_later(&mut later.0));
     println!("commands for the cluster passed for an async client");
+    let named = Options { name: Some("shared".to_string()), ..Options::parse(&urls[0]).unwrap() };
+    let seeds = later.masters();
+    let mut shared = Waited(block_on(asynchronous::SharedCluster::connect(&named, seeds)).unwrap());
+    whole(&mut shared);
+    grouped(&mut shared);
+    block_on(messages_shared(&shared.0));
+    at_once(&mut nodes, &shared.0);
+    println!("commands for the cluster passed for a shared client");
     moves(&mut nodes, &mut cluster);
     migrates(&mut nodes, &mut cluster);
     // It still has the old map.
     block_on(later.0.refresh()).unwrap();
     moves(&mut nodes, &mut later);
     migrates(&mut nodes, &mut later);
+    block_on(shared.0.refresh()).unwrap();
+    moves(&mut nodes, &mut shared);
+    migrates(&mut nodes, &mut shared);
+    moves_in_use(&mut nodes, &shared.0);
     println!("a moving slot passed");
-    failovers(&mut nodes, &mut cluster, &mut later);
+    failovers(&mut nodes, &mut cluster, &mut later, &mut shared);
+    reads_after_failover(&mut nodes, &mut cluster);
+    reads_after_failover(&mut nodes, &mut shared);
     println!("failovers passed");
     leaves(&mut nodes);
     coverage(&mut nodes);
@@ -336,7 +386,12 @@ fn grouped<C: Whole>(c: &mut C) {
     for name in ["MULTI", "ASKING", "SUBSCRIBE"] {
         assert!(matches!(c.command(&cmd(name)), Err(Error::Refused(_))));
     }
-    watches(c);
+    if c.can_watch() {
+        watches(c);
+    } else {
+        assert!(matches!(c.watch(&["a"]), Err(Error::Refused(_))));
+        assert!(matches!(c.blpop::<String, String, _>(&["a"], 1.0), Err(Error::Refused(_))));
+    }
 
     let done: Option<(i64, i64)> = pipe().incr("{t}1").incrby("{t}2", 5).transaction(c).unwrap();
     assert_eq!(done, Some((1, 5)));
@@ -395,6 +450,125 @@ async fn messages_later(c: &mut asynchronous::Cluster) {
     }
 }
 
+async fn messages_shared(c: &asynchronous::SharedCluster) {
+    let mut subscriber = c.subscriber("one").await.unwrap();
+    subscriber.ssubscribe(&["one"]).await.unwrap();
+    assert_eq!(c.spublish("one", "hi").await.unwrap(), 1);
+    assert_eq!(subscriber.next().await.unwrap().payload, b"hi");
+}
+
+/// Many callers, some of whom give up. Each has to get its own replies, by one connection to each node.
+fn at_once(nodes: &mut [Node], c: &asynchronous::SharedCluster) {
+    block_on(join_all((0..100_u64).map(|i| use_it(c, i, 40)).collect()));
+    for node in nodes {
+        let clients: String = node.client.query(&cmd("CLIENT").arg("LIST")).unwrap();
+        assert!(clients.lines().filter(|line| line.contains(" name=shared ")).count() <= 1);
+    }
+    let kept: Vec<Option<u64>> = block_on(c.mget(&(0..100).map(|i| format!("u{i}")).collect::<Vec<_>>())).unwrap();
+    assert_eq!(kept, vec![Some(39); 100]);
+    thread::scope(|scope| {
+        for i in 0..4 {
+            scope.spawn(move || block_on(use_it(c, i, 100)));
+        }
+    });
+    block_on(pipe().flushall(Flush::Now).execute_async(&mut c.clone())).unwrap();
+}
+
+async fn use_it(c: &asynchronous::SharedCluster, i: u64, rounds: u64) {
+    for round in 0..rounds {
+        let (key, word) = (format!("u{i}"), format!("{i}:{round}"));
+        let given_up = timeout(Duration::from_micros((i * 151 + round * 67) % 900), c.echo::<String, _>(&word)).await;
+        if let Some(answer) = given_up {
+            assert_eq!(answer.unwrap(), word);
+        }
+        c.set(&key, round).await.unwrap();
+        assert_eq!(c.get(&key).await.unwrap(), Some(round));
+        let count = format!("{{{key}}}n");
+        let both = pipe().incr(&count).incr(&count).transaction_async::<(i64, i64), _>(&mut c.clone()).await;
+        assert!(matches!(both, Ok(Some((first, second))) if second == first + 1));
+    }
+}
+
+/// A slot goes back and forth under many callers, and none of them notices.
+fn moves_in_use(nodes: &mut [Node], c: &asynchronous::SharedCluster) {
+    let moving = slot(b"m");
+    let address = c.master_of("m").unwrap();
+    let from = nodes.iter().position(|node| address.ends_with(&format!(":{}", node.port))).unwrap();
+    let is_done = AtomicBool::new(false);
+    thread::scope(|scope| {
+        let users = scope.spawn(|| {
+            block_on(join_all((0..50).map(|i| count_until(c, i, &is_done)).collect()))
+        });
+        for round in 0..6 {
+            let (from, to) = if round % 2 == 0 { (from, (from + 1) % 3) } else { ((from + 1) % 3, from) };
+            let (from_id, to_id) = (nodes[from].id.clone(), nodes[to].id.clone());
+            let (host, port) = (nodes[to].host.clone(), nodes[to].port);
+            let owner = nodes[from].port;
+            until("the nodes agree", || nodes[..3].iter_mut().all(|node| owner_of_m(node) == owner));
+            nodes[to].client.cluster_setslot_importing(moving, &from_id).unwrap();
+            nodes[from].client.cluster_setslot_migrating(moving, &to_id).unwrap();
+            loop {
+                let keys: Vec<String> = nodes[from].client.cluster_getkeysinslot(moving, 5).unwrap();
+                if keys.is_empty() {
+                    break;
+                }
+                nodes[from].client.migrate(&host, port, &keys, 0, 5000, MigrateOptions::default()).unwrap();
+                thread::sleep(SECOND / 200);
+            }
+            for i in [to, from, 3 - from - to] {
+                nodes[i].client.cluster_setslot_node(moving, &to_id).unwrap();
+            }
+        }
+        is_done.store(true, Ordering::Relaxed);
+        let counts = users.join().unwrap();
+        assert!(counts.iter().all(|count| *count > 5), "{counts:?}");
+    });
+    block_on(c.flushall(Flush::Now)).unwrap();
+}
+
+async fn count_until(c: &asynchronous::SharedCluster, i: i64, is_done: &AtomicBool) -> i64 {
+    let mut count = 0;
+    while !is_done.load(Ordering::Relaxed) {
+        count += 1;
+        assert_eq!(c.incr(format!("{{m}}{i}")).await.unwrap(), count);
+        assert_eq!(c.get(format!("{{m}}{i}")).await.unwrap(), Some(count));
+        c.set(format!("other{i}"), count).await.unwrap();
+    }
+    count
+}
+
+/// The port of the node that this one takes for the owner of the slot.
+fn owner_of_m(node: &mut Node) -> u16 {
+    match node.client.get::<String, _>("{m}") {
+        Err(Error::Redis(message)) => message.rsplit_once(':').unwrap().1.parse().unwrap(),
+        outcome => {
+            outcome.unwrap();
+            node.port
+        }
+    }
+}
+
+/// A master that a client already knows becomes a replica, and then has to answer reads as one.
+fn reads_after_failover<C: Whole>(nodes: &mut [Node], c: &mut C) {
+    let is_master = |client: &mut Client| client.role().unwrap()[0] == Value::Bytes(b"master".to_vec());
+    c.read_from_replicas(true);
+    set(c, 1);
+    // The replica took over from its master before.
+    for (old, new) in [(4, 1), (1, 4)] {
+        nodes[new].client.cluster_failover(ClusterFailover::TakeOver).unwrap();
+        until("the replica takes over", || is_master(&mut nodes[new].client));
+        until("the old master follows", || {
+            let role = nodes[old].client.role().unwrap();
+            role.get(3) == Some(&Value::Bytes(b"connected".to_vec()))
+        });
+        set(c, 2);
+        for i in 0..100 {
+            assert!(c.get::<i64, _>(format!("w{i}")).unwrap().is_some());
+        }
+    }
+    c.read_from_replicas(false);
+}
+
 /// Moves the slot of `{m}` from the node that has it to another one, while it is in use.
 fn moves<C: Whole>(nodes: &mut [Node], cluster: &mut C) {
     let moving = slot(b"m");
@@ -405,7 +579,9 @@ fn moves<C: Whole>(nodes: &mut [Node], cluster: &mut C) {
     let (host, port) = (nodes[to].host.clone(), nodes[to].port);
     cluster.set("{m}1", "a").unwrap();
     cluster.set("{m}2", "b").unwrap();
-    cluster.watch(&["{m}2"]).unwrap();
+    if cluster.can_watch() {
+        cluster.watch(&["{m}2"]).unwrap();
+    }
     let kept: BTreeMap<String, String> = [("f".to_string(), "v".to_string())].into_iter().collect();
 
     nodes[to].client.cluster_setslot_importing(moving, &from_id).unwrap();
@@ -434,7 +610,9 @@ fn moves<C: Whole>(nodes: &mut [Node], cluster: &mut C) {
         nodes[i].client.cluster_setslot_node(moving, &to_id).unwrap();
     }
     // The client still has the old map, and what it watched was there.
-    assert_eq!(pipe().get("{m}2").transaction::<(Option<String>,), _>(cluster).unwrap(), None);
+    if cluster.can_watch() {
+        assert_eq!(pipe().get("{m}2").transaction::<(Option<String>,), _>(cluster).unwrap(), None);
+    }
     let done: Option<(Option<String>, i64)> = pipe().get("{m}2").incr("{m}4").transaction(cluster).unwrap();
     assert_eq!(done, Some((Some("b".to_string()), 1)));
     assert!(cluster.master_of("m").unwrap().ends_with(&format!(":{}", nodes[to].port)));
@@ -484,10 +662,11 @@ fn write<C: Whole>(cluster: &mut C, round: i64) {
     }
 }
 
-fn failovers<A: Whole, B: Whole>(nodes: &mut [Node], cluster: &mut A, later: &mut B) {
+fn failovers<A: Whole, B: Whole, S: Whole>(nodes: &mut [Node], cluster: &mut A, later: &mut B, shared: &mut S) {
     let is_master = |client: &mut Client| client.role().unwrap()[0] == Value::Bytes(b"master".to_vec());
     write(cluster, 1);
     write(later, 10);
+    write(shared, 100);
     for (i, way) in [ClusterFailover::Default, ClusterFailover::Force].into_iter().enumerate() {
         nodes[i + 3].client.cluster_failover(way).unwrap();
         // It goes on meanwhile. A forced failover doesn't tell the old master, which goes on to take writes for a
@@ -495,14 +674,17 @@ fn failovers<A: Whole, B: Whole>(nodes: &mut [Node], cluster: &mut A, later: &mu
         if way == ClusterFailover::Force {
             set(cluster, 3);
             set(later, 30);
+            set(shared, 300);
         } else {
             write(cluster, 2);
             write(later, 20);
+            write(shared, 200);
         }
         until("the replica takes over", || is_master(&mut nodes[i + 3].client));
         until("the old master steps down", || !is_master(&mut nodes[i].client));
         write(cluster, i as i64 + 4);
         write(later, i as i64 + 40);
+        write(shared, i as i64 + 400);
     }
 
     // And without the old master, which is gone for good.
@@ -513,12 +695,17 @@ fn failovers<A: Whole, B: Whole>(nodes: &mut [Node], cluster: &mut A, later: &mu
     until("the last replica takes over", || is_master(replica));
     // A connection that was open breaks once, since nobody knows whether the command ran.
     for i in 0..100 {
-        for outcome in [cluster.set(format!("w{i}"), 0), later.set(format!("w{i}"), 0)] {
+        for outcome in [
+            cluster.set(format!("w{i}"), 0),
+            later.set(format!("w{i}"), 0),
+            shared.set(format!("w{i}"), 0),
+        ] {
             assert!(matches!(outcome, Ok(()) | Err(Error::Io(_))), "{outcome:?}");
         }
     }
     write(cluster, 6);
     write(later, 60);
+    write(shared, 600);
 }
 
 fn leaves(nodes: &mut [Node]) {

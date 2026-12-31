@@ -273,8 +273,10 @@ fn cluster(options: &Options, ports: &[u16]) {
     assert_eq!(found, values.values().map(|value| Some(*value)).collect::<Vec<_>>());
     block_on(async {
         let seeds = vec![format!("127.0.0.1:{}", ports[0])];
-        let mut later = asynchronous::Cluster::connect(options, seeds).await.unwrap();
+        let mut later = asynchronous::Cluster::connect(options, seeds.clone()).await.unwrap();
         assert_eq!(later.mget::<i64, _>(&keys).await.unwrap(), found);
+        let shared = asynchronous::SharedCluster::connect(options, seeds).await.unwrap();
+        assert_eq!(shared.mget::<i64, _>(&keys).await.unwrap(), found);
     });
     assert!(nodes.iter_mut().all(|node| node.dbsize().unwrap() > 0));
 }
