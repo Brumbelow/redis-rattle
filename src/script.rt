@@ -1,0 +1,100 @@
+//! Lua scripts, and a lock that is made of two.
+
+#![dialect(Rust)]
+
+use crate::choices::{Expiry, SetOptions, When};
+use crate::command::Argument;
+use crate::commands::Commands;
+use crate::connection::Connection;
+use crate::error::Result;
+use crate::from_value::FromValue;
+use std::fs::File;
+use std::io::Read;
+use std::thread;
+use std::time::{Duration, Instant};
+
+/// A script that the server knows by its hash.
+#[derive(Clone, Debug)]
+pub struct Script {
+    code: String,
+    hash: String,
+}
+
+impl Script {
+    pub fn load<C: Connection>(connection: &mut C, code: &str) -> Result<Script> {
+        Ok(Script { code: code.to_string(), hash: connection.script_load(code)? })
+    }
+
+    pub fn hash(&self) -> &str {
+        &self.hash
+    }
+
+    /// Runs it. A server that has forgotten it, or never knew it, gets it again.
+    pub fn run<T: FromValue, C: Connection, K: Argument, V: Argument>(
+        &self,
+        connection: &mut C,
+        keys: &[K],
+        arguments: &[V],
+    ) -> Result<T> {
+        match connection.evalsha(&self.hash, keys, arguments) {
+            Err(error) if error.code() == Some("NOSCRIPT") => connection.eval(&self.code, keys, arguments),
+            outcome => outcome,
+        }
+    }
+}
+
+const RELEASE: &str = "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) end return 0";
+const EXTEND: &str =
+    "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('pexpire', KEYS[1], ARGV[2]) end return 0";
+
+/// How long to wait before another try.
+const PAUSE: Duration = Duration::from_millis(50);
+
+/// A lock on one server. It ends by itself after its time, so whoever holds it for longer has to `extend` it.
+#[derive(Debug)]
+pub struct Lock {
+    key: Vec<u8>,
+    /// Only the holder knows it, so nobody else can release the lock.
+    token: String,
+}
+
+impl Lock {
+    /// Takes the lock for `time`, or gives None if it isn't free within `patience`.
+    pub fn acquire<C: Connection, K: Argument>(
+        connection: &mut C,
+        key: K,
+        time: Duration,
+        patience: Duration,
+    ) -> Result<Option<Lock>> {
+        let lock = Lock { key: key.to_argument(), token: token()? };
+        let options = SetOptions { when: When::New, expiry: Expiry::After(time) };
+        let start = Instant::now();
+        loop {
+            if connection.set_with(&lock.key, &lock.token, options)? {
+                return Ok(Some(lock));
+            }
+            let left = patience.saturating_sub(start.elapsed());
+            if left.is_zero() {
+                return Ok(None);
+            }
+            thread::sleep(left.min(PAUSE));
+        }
+    }
+
+    /// Whether the lock was still held.
+    pub fn release<C: Connection>(self, connection: &mut C) -> Result<bool> {
+        connection.eval(RELEASE, &[&self.key], &[&self.token])
+    }
+
+    /// Makes the lock end after `time` from now, and says whether it was still held.
+    pub fn extend<C: Connection>(&self, connection: &mut C, time: Duration) -> Result<bool> {
+        let time = (time.as_millis() as u64).max(1).to_string();
+        connection.eval(EXTEND, &[&self.key], &[&self.token, &time])
+    }
+}
+
+fn token() -> Result<String> {
+    let mut bytes = [0; 16];
+    File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+}
