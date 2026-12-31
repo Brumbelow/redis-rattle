@@ -1,0 +1,48 @@
+//! Commands as Redis reads them: a count, then each argument behind its length.
+
+#![dialect(Rattle)]
+
+ghost { use Rattle.redis.specs.Wire as wire };
+
+/// Appends one command. Arguments may hold any bytes, since Redis goes by their lengths.
+#[total]
+pub fn encode(out: &mut Vec<u8>, arguments: &[Vec<u8>])
+    ensures { out.new ≡ out.old ++ wire.command arguments.now }
+{
+    header(out, b'*', arguments.len());
+    let mut rest = arguments;
+    while let [first, others @ ..] = rest {
+        argument(out, first);
+        rest = others;
+    }
+}
+
+#[total]
+fn argument(out: &mut Vec<u8>, bytes: &[u8])
+    ensures { out.new ≡ out.old ++ wire.bulk bytes.now }
+{
+    header(out, b'$', bytes.len());
+    out.extend_from_slice(bytes);
+    out.push(b'\r');
+    out.push(b'\n');
+}
+
+#[total]
+fn header(out: &mut Vec<u8>, kind: u8, count: usize)
+    ensures { out.new ≡ out.old ++ wire.header kind count }
+{
+    out.push(kind);
+    decimal(out, count);
+    out.push(b'\r');
+    out.push(b'\n');
+}
+
+#[total]
+fn decimal(out: &mut Vec<u8>, number: usize)
+    ensures { out.new ≡ out.old ++ wire.of_natural number }
+{
+    if number >= 10 {
+        decimal(out, number / 10);
+    }
+    out.push(b'0' + (number % 10) as u8);
+}

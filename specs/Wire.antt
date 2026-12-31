@@ -1,0 +1,22 @@
+-- A command in RESP.
+
+from Prim.Native.Nat use ℕ
+from native.List use length
+from std.List use List, [], ◌++◌, ◌∷◌
+pub from Rattle.core.specs.Numbers.Decimal use of_natural
+
+abbrev pub line_end : List ℕ
+line_end = [ 13, 10 ]
+
+abbrev pub header : (kind count : ℕ) → List ℕ
+header kind count = kind ∷ of_natural count ++ line_end
+
+abbrev pub bulk : List ℕ → List ℕ
+bulk bytes = header 36 (length bytes) ++ bytes ++ line_end
+
+abbrev pub bulks : List (List ℕ) → List ℕ
+bulks [] = []
+bulks (first ∷ rest) = bulk first ++ bulks rest
+
+abbrev pub command : List (List ℕ) → List ℕ
+command arguments = header 42 (length arguments) ++ bulks arguments
