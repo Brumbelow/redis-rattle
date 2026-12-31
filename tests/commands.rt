@@ -1,0 +1,1003 @@
+//! Runs every command on two real servers of its own: `commands URL SOCKET OTHER_URL`. It empties them.
+
+#![dialect(Rust)]
+
+use redis::*;
+use std::collections::{BTreeMap, BTreeSet};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime};
+
+const SECOND: Duration = Duration::from_secs(1);
+
+/// What the server knows but this never calls on it, and why.
+const UNCALLED: [&str; 14] = [
+    // They change how a connection answers, so the client refuses them.
+    "client|reply", "quit", "reset", "script|debug",
+    // Between servers.
+    "psync", "replconf", "restore-asking", "sync",
+    // For Redis's own tests.
+    "pfdebug", "pfselftest",
+    // `cluster.rt` calls them, and the last test here stops a server.
+    "asking", "readonly", "readwrite", "shutdown",
+];
+
+fn main() {
+    let arguments: Vec<String> = std::env::args().collect();
+    let options = Options::parse(&arguments[1]).unwrap();
+    let other = Options::parse(&arguments[3]).unwrap();
+    let mut client = Client::connect(&options).unwrap();
+    client.config_resetstat().unwrap();
+
+    for protocol in [Protocol::Resp3, Protocol::Resp2] {
+        let options = Options { protocol, ..options.clone() };
+        let other = Options { protocol, ..other.clone() };
+        let mut client = Client::connect(&options).unwrap();
+        assert_eq!(client.is_resp3(), protocol == Protocol::Resp3);
+        client.flushall(Flush::Now).unwrap();
+        strings(&mut client);
+        bits(&mut client);
+        keys(&mut client, &other);
+        hashes(&mut client);
+        lists(&mut client);
+        sets(&mut client);
+        sorted_sets(&mut client);
+        places(&mut client);
+        logs(&mut client);
+        streams(&mut client);
+        scripts(&mut client, &options);
+        pipelines(&mut client);
+        messages(&mut client, &options);
+        connections(&mut client, &options);
+        users(&mut client, &options);
+        server(&mut client);
+        waits(&mut client, &options);
+        scans(&mut client);
+        locks(&mut client);
+        monitors(&mut client, &options);
+        replicas(&mut client, &options, &other);
+        client.flushall(Flush::Now).unwrap();
+        println!("{protocol:?}: every group passed");
+    }
+    caches(&options);
+    sockets(&arguments[2]);
+    coverage(&mut client);
+    Client::connect(&other).unwrap().shutdown(Some(false)).unwrap();
+    thread::sleep(SECOND / 5);
+    assert!(Client::connect(&other).is_err());
+    println!("all commands passed");
+}
+
+fn some(text: &str) -> Option<String> {
+    Some(text.to_string())
+}
+
+fn list(items: &[&str]) -> Vec<String> {
+    items.iter().map(|item| item.to_string()).collect()
+}
+
+fn pairs(items: &[(&str, &str)]) -> Vec<(String, String)> {
+    items.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect()
+}
+
+fn scores(items: &[(&str, f64)]) -> Vec<(String, f64)> {
+    items.iter().map(|(member, score)| (member.to_string(), *score)).collect()
+}
+
+fn sorted(mut items: Vec<String>) -> Vec<String> {
+    items.sort();
+    items
+}
+
+fn code<T>(outcome: Result<T>) -> String {
+    match outcome {
+        Err(error) => error.code().unwrap_or("no code").to_string(),
+        Ok(_) => "no error".to_string(),
+    }
+}
+
+fn strings(c: &mut Client) {
+    let none: Option<String> = None;
+    c.set("s", "hello").unwrap();
+    assert_eq!(c.get("s").unwrap(), some("hello"));
+    assert_eq!(c.get("none").unwrap(), none);
+    assert_eq!(c.append("s", " you").unwrap(), 9);
+    assert_eq!(c.strlen("s").unwrap(), 9);
+    assert_eq!(c.getrange::<String, _>("s", 0, 4).unwrap(), "hello");
+    assert_eq!(c.substr::<String, _>("s", -3, -1).unwrap(), "you");
+    assert_eq!(c.setrange("s", 6, "all").unwrap(), 9);
+    assert_eq!(c.getset("s", "new").unwrap(), some("hello all"));
+    assert_eq!(c.getdel("s").unwrap(), some("new"));
+    assert_eq!(c.getdel("s").unwrap(), none);
+
+    assert_eq!(c.incr("n").unwrap(), 1);
+    assert_eq!(c.incrby("n", 10).unwrap(), 11);
+    assert_eq!(c.decr("n").unwrap(), 10);
+    assert_eq!(c.decrby("n", 4).unwrap(), 6);
+    assert_eq!(c.incrbyfloat("n", 0.5).unwrap(), 6.5);
+    assert_eq!(c.get::<f64, _>("n").unwrap(), Some(6.5));
+    assert_eq!(code(c.incr("n")), "ERR");
+
+    c.mset(&[("a", "1"), ("b", "2")]).unwrap();
+    assert_eq!(c.mget(&["a", "none", "b"]).unwrap(), vec![Some(1), None, Some(2)]);
+    assert!(!c.msetnx(&[("b", "3"), ("c", "3")]).unwrap());
+    assert!(c.msetnx(&[("d", "3"), ("e", "3")]).unwrap());
+    assert!(!c.setnx("a", "x").unwrap());
+    assert!(c.setnx("f", "x").unwrap());
+
+    c.setex("t", 100, "x").unwrap();
+    assert_eq!(c.ttl("t").unwrap(), Ttl::Is(100));
+    c.psetex("t", 100_000, "x").unwrap();
+    assert!(matches!(c.pttl("t").unwrap(), Ttl::Is(99_000..=100_000)));
+    assert_eq!(c.getex("t", Expiry::Unchanged).unwrap(), some("x"));
+    assert_eq!(c.ttl("t").unwrap(), Ttl::Is(100));
+    assert_eq!(c.getex("t", Expiry::Never).unwrap(), some("x"));
+    assert_eq!(c.ttl("t").unwrap(), Ttl::Never);
+
+    let expiring = |expiry| SetOptions { when: When::Always, expiry };
+    assert!(c.set_with("t", "y", expiring(Expiry::After(SECOND * 50))).unwrap());
+    assert_eq!(c.ttl("t").unwrap(), Ttl::Is(50));
+    assert!(c.set_with("t", "z", expiring(Expiry::Unchanged)).unwrap());
+    assert_eq!(c.ttl("t").unwrap(), Ttl::Is(50));
+    assert!(c.set_with("t", "z", expiring(Expiry::At(SystemTime::now() + SECOND * 500))).unwrap());
+    assert!(matches!(c.ttl("t").unwrap(), Ttl::Is(498..=501)));
+    assert!(!c.set_with("t", "z", SetOptions { when: When::New, expiry: Expiry::Never }).unwrap());
+    assert!(!c.set_with("none", "z", SetOptions { when: When::Existing, expiry: Expiry::Never }).unwrap());
+    assert_eq!(c.set_and_get("t", "w", SetOptions::default()).unwrap(), some("z"));
+    assert_eq!(c.set_and_get("fresh", "w", SetOptions::default()).unwrap(), none);
+
+    c.mset(&[("x", "ohmytext"), ("y", "mynewtext")]).unwrap();
+    assert_eq!(c.lcs::<String, _, _>("x", "y").unwrap(), "mytext");
+    assert_eq!(c.lcs_len("x", "y").unwrap(), 6);
+    let found = c.lcs_idx("x", "y", 4).unwrap();
+    assert_eq!(found["len"], Value::Integer(6));
+    let matches: Vec<((i64, i64), (i64, i64), i64)> = FromValue::from_value(found["matches"].clone()).unwrap();
+    assert_eq!(matches, vec![((4, 7), (5, 8), 4)]);
+}
+
+fn bits(c: &mut Client) {
+    c.set("bits", "foobar").unwrap();
+    assert_eq!(c.bitcount("bits").unwrap(), 26);
+    assert_eq!(c.bitcount_range("bits", 1, 1, Unit::Bytes).unwrap(), 6);
+    assert_eq!(c.bitcount_range("bits", 5, 30, Unit::Bits).unwrap(), 17);
+    c.set("bits", &[0u8, 0xff, 0xf0][..]).unwrap();
+    assert_eq!(c.bitpos("bits", true).unwrap(), 8);
+    assert_eq!(c.bitpos_range("bits", true, 2, -1, Unit::Bytes).unwrap(), 16);
+    assert_eq!(c.bitpos_range("bits", false, 9, -1, Unit::Bits).unwrap(), 20);
+    assert!(!c.setbit("bits", 0, true).unwrap());
+    assert!(c.getbit("bits", 0).unwrap());
+
+    c.set("p", &[0b1100u8][..]).unwrap();
+    c.set("q", &[0b1010u8][..]).unwrap();
+    let steps = [(BitOperation::And, 0b1000u8), (BitOperation::Or, 0b1110), (BitOperation::Xor, 0b0110)];
+    for (operation, expected) in steps {
+        assert_eq!(c.bitop(operation, "r", &["p", "q"]).unwrap(), 1);
+        assert_eq!(c.get::<Vec<u8>, _>("r").unwrap(), Some(vec![expected]));
+    }
+    c.bitop(BitOperation::Not, "r", &["p"]).unwrap();
+    assert_eq!(c.get::<Vec<u8>, _>("r").unwrap(), Some(vec![0b1111_0011]));
+
+    let field = |name: &str, at: &str| (name.to_string(), at.to_string());
+    let (kind, first) = field("u8", "#0");
+    let steps = [
+        BitStep::Set(kind.clone(), first.clone(), 250),
+        BitStep::Add(kind.clone(), first.clone(), 10),
+        BitStep::Overflow(Overflow::Saturate),
+        BitStep::Add(kind.clone(), first.clone(), 300),
+        BitStep::Overflow(Overflow::Fail),
+        BitStep::Add(kind.clone(), first.clone(), 1),
+    ];
+    assert_eq!(c.bitfield("field", &steps).unwrap(), vec![Some(0), Some(4), Some(255), None]);
+    assert_eq!(c.bitfield_ro("field", &[BitStep::Get(kind, first)]).unwrap(), vec![Some(255)]);
+}
+
+fn keys(c: &mut Client, other: &Options) {
+    c.flushdb(Flush::Later).unwrap();
+    c.set("k", "v").unwrap();
+    assert_eq!(c.exists(&["k", "k", "none"]).unwrap(), 2);
+    assert_eq!(c.touch(&["k", "none"]).unwrap(), 1);
+    assert_eq!(c.key_type("k").unwrap(), "string");
+    assert_eq!(c.key_type("none").unwrap(), "none");
+    assert_eq!(c.randomkey().unwrap(), some("k"));
+    assert_eq!(c.keys::<String, _>("*").unwrap(), list(&["k"]));
+
+    assert_eq!(c.ttl("k").unwrap(), Ttl::Never);
+    assert_eq!(c.ttl("none").unwrap(), Ttl::NoKey);
+    assert!(!c.expire("k", 10, Replace::IfSome).unwrap());
+    assert!(c.expire("k", 10, Replace::IfNone).unwrap());
+    assert!(!c.expire("k", 5, Replace::IfLater).unwrap());
+    assert!(c.expire("k", 5, Replace::IfEarlier).unwrap());
+    assert!(c.pexpire("k", 9_000, Replace::Always).unwrap());
+    assert!(matches!(c.pttl("k").unwrap(), Ttl::Is(8_000..=9_000)));
+    assert!(c.expireat("k", 4_000_000_000, Replace::Always).unwrap());
+    assert_eq!(c.expiretime("k").unwrap(), Ttl::Is(4_000_000_000));
+    assert!(c.pexpireat("k", 4_000_000_000_123, Replace::Always).unwrap());
+    assert_eq!(c.pexpiretime("k").unwrap(), Ttl::Is(4_000_000_000_123));
+    assert!(c.persist("k").unwrap());
+    assert!(!c.persist("k").unwrap());
+
+    c.rename("k", "l").unwrap();
+    assert!(c.renamenx("l", "k").unwrap());
+    assert_eq!(code(c.rename("none", "k")), "ERR");
+    assert!(c.copy("k", "copy", None, false).unwrap());
+    assert!(!c.copy("k", "copy", None, false).unwrap());
+    assert!(c.copy("k", "copy", Some(1), true).unwrap());
+    assert!(c.move_key("copy", 2).unwrap());
+    assert!(!c.move_key("none", 2).unwrap());
+
+    let dumped = c.dump("k").unwrap().unwrap();
+    assert_eq!(c.dump("none").unwrap(), None);
+    c.restore("back", 0, &dumped, RestoreOptions::default()).unwrap();
+    assert_eq!(c.get("back").unwrap(), some("v"));
+    assert_eq!(code(c.restore("back", 0, &dumped, RestoreOptions::default())), "BUSYKEY");
+    let options = RestoreOptions { replaces: true, is_absolute: true, idle_time: Some(1000), frequency: None };
+    c.restore("back", 4_000_000_000_000, &dumped, options).unwrap();
+    assert_eq!(c.pexpiretime("back").unwrap(), Ttl::Is(4_000_000_000_000));
+    assert!(c.object_idletime("back").unwrap().unwrap() >= 1000);
+    assert_eq!(c.object_encoding("k").unwrap(), some("embstr"));
+    assert_eq!(c.object_refcount("k").unwrap(), Some(1));
+    assert_eq!(c.object_refcount("none").unwrap(), None);
+    c.config_set(&[("maxmemory-policy", "allkeys-lfu")]).unwrap();
+    c.set("often", "word").unwrap();
+    assert!(c.object_freq("often").unwrap().unwrap() > 0);
+    c.config_set(&[("maxmemory-policy", "noeviction")]).unwrap();
+
+    c.rpush("numbers", &["3", "1", "2"]).unwrap();
+    c.mset(&[("name_1", "one"), ("name_2", "two"), ("name_3", "three")]).unwrap();
+    assert_eq!(c.sort("numbers", SortOptions::default()).unwrap(), vec![1, 2, 3]);
+    let named = SortOptions { get: list(&["name_*"]), order: Order::Descending, ..Default::default() };
+    assert_eq!(c.sort::<String, _>("numbers", named.clone()).unwrap(), list(&["three", "two", "one"]));
+    let by_name = SortOptions { by: some("name_*"), is_alphabetic: true, limit: Some((0, 2)), ..Default::default() };
+    assert_eq!(c.sort_ro("numbers", by_name).unwrap(), vec![1, 3]);
+    assert_eq!(c.sort_store("numbers", named, "names").unwrap(), 3);
+    assert_eq!(c.lrange::<String, _>("names", 0, -1).unwrap(), list(&["three", "two", "one"]));
+
+    let (cursor, all): (u64, Vec<String>) =
+        c.scan(0, ScanOptions { count: Some(1000), kind: some("list"), ..Default::default() }).unwrap();
+    assert_eq!((cursor, sorted(all)), (0, list(&["names", "numbers"])));
+
+    // To another server and back.
+    let mut there = Client::connect(other).unwrap();
+    there.flushall(Flush::Now).unwrap();
+    let (host, port) = place(other);
+    let options = MigrateOptions { copies: true, ..Default::default() };
+    assert_eq!(c.migrate(&host, port, &["name_1", "name_2"], 0, 5000, options).unwrap(), "OK");
+    assert_eq!(there.get("name_2").unwrap(), some("two"));
+    assert_eq!(c.migrate(&host, port, &["name_3"], 0, 5000, MigrateOptions::default()).unwrap(), "OK");
+    assert_eq!(c.exists(&["name_1", "name_3"]).unwrap(), 1);
+    assert_eq!(c.migrate(&host, port, &["none"], 0, 5000, MigrateOptions::default()).unwrap(), "NOKEY");
+
+    assert_eq!(c.del(&["name_1", "none"]).unwrap(), 1);
+    assert_eq!(c.unlink(&["name_2", "none"]).unwrap(), 1);
+}
+
+/// The host and port of a server.
+fn place(options: &Options) -> (String, u16) {
+    match &options.address {
+        Address::Tcp(address) => {
+            let (host, port) = address.rsplit_once(':').unwrap();
+            (host.to_string(), port.parse::<u16>().unwrap())
+        }
+        Address::Unix(_) => panic!("the server needs a port"),
+    }
+}
+
+fn hashes(c: &mut Client) {
+    assert_eq!(c.hset("h", &[("a", "1"), ("b", "2")]).unwrap(), 2);
+    assert_eq!(c.hset("h", &[("a", "3")]).unwrap(), 0);
+    c.hmset("h", &[("c", "x")]).unwrap();
+    assert!(!c.hsetnx("h", "a", "9").unwrap());
+    assert!(c.hsetnx("h", "d", "9").unwrap());
+    assert_eq!(c.hget("h", "a").unwrap(), Some(3));
+    assert_eq!(c.hget::<String, _, _>("h", "none").unwrap(), None);
+    assert_eq!(c.hmget("h", &["a", "none", "c"]).unwrap(), vec![some("3"), None, some("x")]);
+    assert!(c.hexists("h", "a").unwrap());
+    assert!(!c.hexists("h", "none").unwrap());
+    assert_eq!(c.hlen("h").unwrap(), 4);
+    assert_eq!(c.hstrlen("h", "c").unwrap(), 1);
+    assert_eq!(c.hkeys::<String, _>("h").unwrap(), list(&["a", "b", "c", "d"]));
+    assert_eq!(c.hvals::<String, _>("h").unwrap(), list(&["3", "2", "x", "9"]));
+    let all: Vec<(String, String)> = c.hgetall("h").unwrap();
+    assert_eq!(all, pairs(&[("a", "3"), ("b", "2"), ("c", "x"), ("d", "9")]));
+    let map: BTreeMap<String, String> = c.hgetall("h").unwrap();
+    assert_eq!(map["c"], "x");
+    let nothing: BTreeMap<String, String> = c.hgetall("none").unwrap();
+    assert!(nothing.is_empty());
+    assert_eq!(c.hincrby("h", "a", 4).unwrap(), 7);
+    assert_eq!(c.hincrbyfloat("h", "a", 0.25).unwrap(), 7.25);
+    assert_eq!(c.hdel("h", &["b", "c", "d", "none"]).unwrap(), 3);
+    assert_eq!(c.hrandfield("h").unwrap(), some("a"));
+    assert_eq!(c.hrandfield::<String, _>("none").unwrap(), None);
+    assert_eq!(c.hrandfield_count::<String, _>("h", -2).unwrap(), list(&["a", "a"]));
+    let values: Vec<(String, f64)> = c.hrandfield_withvalues("h", 5).unwrap();
+    assert_eq!(values, scores(&[("a", 7.25)]));
+    let step: (u64, Vec<(String, f64)>) = c.hscan("h", 0, ScanOptions::matching("a*")).unwrap();
+    assert_eq!(step, (0, scores(&[("a", 7.25)])));
+}
+
+fn lists(c: &mut Client) {
+    assert_eq!(c.rpush("l", &["b", "c"]).unwrap(), 2);
+    assert_eq!(c.lpush("l", &["a"]).unwrap(), 3);
+    assert_eq!(c.rpushx("l", &["d"]).unwrap(), 4);
+    assert_eq!(c.lpushx("none", &["d"]).unwrap(), 0);
+    assert_eq!(c.llen("l").unwrap(), 4);
+    assert_eq!(c.lindex("l", -1).unwrap(), some("d"));
+    assert_eq!(c.lindex::<String, _>("l", 9).unwrap(), None);
+    assert_eq!(c.linsert("l", Place::Before, "b", "ab").unwrap(), 5);
+    assert_eq!(c.linsert("l", Place::After, "none", "x").unwrap(), -1);
+    assert_eq!(c.lrange::<String, _>("l", 0, -1).unwrap(), list(&["a", "ab", "b", "c", "d"]));
+    c.lset("l", 1, "a").unwrap();
+    assert_eq!(c.lpos("l", "a", PositionOptions::default()).unwrap(), Some(0));
+    assert_eq!(c.lpos("l", "none", PositionOptions::default()).unwrap(), None);
+    let last = PositionOptions { rank: Some(-1), most_compared: Some(100) };
+    assert_eq!(c.lpos_count("l", "a", 0, last).unwrap(), vec![1, 0]);
+    assert_eq!(c.lrem("l", 1, "a").unwrap(), 1);
+    c.ltrim("l", 0, 2).unwrap();
+    assert_eq!(c.lrange::<String, _>("l", 0, -1).unwrap(), list(&["a", "b", "c"]));
+
+    assert_eq!(c.lmove("l", "m", Side::Left, Side::Right).unwrap(), some("a"));
+    assert_eq!(c.rpoplpush("l", "m").unwrap(), some("c"));
+    assert_eq!(c.lpop("l").unwrap(), some("b"));
+    assert_eq!(c.lpop::<String, _>("l").unwrap(), None);
+    assert_eq!(c.rpop("m").unwrap(), some("a"));
+    c.rpush("l", &["1", "2", "3", "4", "5", "6", "7", "8"]).unwrap();
+    assert_eq!(c.lpop_count("l", 2).unwrap(), Some(vec![1, 2]));
+    assert_eq!(c.rpop_count("l", 2).unwrap(), Some(vec![8, 7]));
+    assert_eq!(c.rpop_count::<i64, _>("none", 2).unwrap(), None);
+    assert_eq!(c.lmpop(&["none", "l"], Side::Left, 1).unwrap(), Some(("l".to_string(), vec![3])));
+    assert_eq!(c.lmpop::<String, String, _>(&["none"], Side::Left, 1).unwrap(), None);
+    assert_eq!(c.blmpop(0.0, &["l"], Side::Right, 1).unwrap(), Some(("l".to_string(), vec![6])));
+    assert_eq!(c.blpop(&["none", "l"], 0.0).unwrap(), Some(("l".to_string(), 4)));
+    assert_eq!(c.brpop(&["l"], 0.0).unwrap(), Some(("l".to_string(), 5)));
+    c.rpush("l", &["1", "2"]).unwrap();
+    assert_eq!(c.blmove("l", "m", Side::Left, Side::Left, 0.0).unwrap(), Some(1));
+    assert_eq!(c.brpoplpush("l", "m", 0.0).unwrap(), Some(2));
+}
+
+fn sets(c: &mut Client) {
+    assert_eq!(c.sadd("u", &["a", "b", "c", "a"]).unwrap(), 3);
+    assert_eq!(c.sadd("v", &["b", "c", "d"]).unwrap(), 3);
+    assert_eq!(c.scard("u").unwrap(), 3);
+    assert!(c.sismember("u", "a").unwrap());
+    assert_eq!(c.smismember("u", &["a", "none"]).unwrap(), vec![true, false]);
+    assert_eq!(sorted(c.smembers("u").unwrap()), list(&["a", "b", "c"]));
+    assert_eq!(sorted(c.sdiff(&["u", "v"]).unwrap()), list(&["a"]));
+    assert_eq!(sorted(c.sinter(&["u", "v"]).unwrap()), list(&["b", "c"]));
+    assert_eq!(sorted(c.sunion(&["u", "v"]).unwrap()), list(&["a", "b", "c", "d"]));
+    assert_eq!(c.sintercard(&["u", "v"], 0).unwrap(), 2);
+    assert_eq!(c.sintercard(&["u", "v"], 1).unwrap(), 1);
+    assert_eq!(c.sdiffstore("w", &["u", "v"]).unwrap(), 1);
+    assert_eq!(c.sinterstore("w", &["u", "v"]).unwrap(), 2);
+    assert_eq!(c.sunionstore("w", &["u", "v"]).unwrap(), 4);
+    assert!(c.smove("w", "x", "a").unwrap());
+    assert!(!c.smove("w", "x", "a").unwrap());
+    assert_eq!(c.srandmember("x").unwrap(), some("a"));
+    assert_eq!(c.srandmember_count::<String, _>("x", -3).unwrap(), list(&["a", "a", "a"]));
+    assert_eq!(c.sscan("x", 0, ScanOptions::default()).unwrap(), (0, list(&["a"])));
+    assert_eq!(c.spop("x").unwrap(), some("a"));
+    assert_eq!(c.spop::<String, _>("x").unwrap(), None);
+    assert_eq!(c.srem("w", &["b", "none"]).unwrap(), 1);
+    assert_eq!(sorted(c.spop_count("w", 9).unwrap()), list(&["c", "d"]));
+}
+
+fn sorted_sets(c: &mut Client) {
+    assert_eq!(c.zadd("z", &[(1.0, "a"), (2.5, "b"), (f64::INFINITY, "c")]).unwrap(), 3);
+    let options = ZaddOptions { when: When::Existing, only_higher: true, only_lower: false, counts_changed: true };
+    assert_eq!(c.zadd_with("z", options, &[(0.5, "a"), (3.0, "b"), (1.0, "new")]).unwrap(), 1);
+    assert_eq!(c.zadd_incr("z", ZaddOptions::default(), 1.0, "a").unwrap(), Some(2.0));
+    let lower = ZaddOptions { only_lower: true, ..Default::default() };
+    assert_eq!(c.zadd_incr("z", lower, 1.0, "a").unwrap(), None);
+    assert_eq!(c.zincrby("z", -1.0, "a").unwrap(), 1.0);
+    assert_eq!(c.zcard("z").unwrap(), 3);
+    assert_eq!(c.zcount("z", "(1", "+inf").unwrap(), 2);
+    assert_eq!(c.zscore("z", "c").unwrap(), Some(f64::INFINITY));
+    assert_eq!(c.zscore("z", "none").unwrap(), None);
+    assert_eq!(c.zmscore("z", &["b", "none"]).unwrap(), vec![Some(3.0), None]);
+    assert_eq!(c.zrank("z", "b").unwrap(), Some(1));
+    assert_eq!(c.zrevrank("z", "c").unwrap(), Some(0));
+    assert_eq!(c.zrank("z", "none").unwrap(), None);
+
+    let all = scores(&[("a", 1.0), ("b", 3.0), ("c", f64::INFINITY)]);
+    let backwards = scores(&[("c", f64::INFINITY), ("b", 3.0), ("a", 1.0)]);
+    assert_eq!(c.zrange::<String, _>("z", 0, 1).unwrap(), list(&["a", "b"]));
+    assert_eq!(c.zrange_withscores::<String, _>("z", 0, -1).unwrap(), all);
+    let by_score = RangeOptions { by_score: true, is_reversed: true, limit: Some((0, 1)), ..Default::default() };
+    assert_eq!(c.zrange_with::<String, _, _, _>("z", 5, 0, by_score).unwrap(), list(&["b"]));
+    assert_eq!(c.zrange_with_withscores::<String, _, _, _>("z", 5, 0, by_score).unwrap(), scores(&[("b", 3.0)]));
+    assert_eq!(c.zrangebyscore::<String, _, _, _>("z", "-inf", 3, None).unwrap(), list(&["a", "b"]));
+    assert_eq!(c.zrangebyscore_withscores::<String, _, _, _>("z", 1, "+inf", Some((0, 5))).unwrap(), all);
+    assert_eq!(c.zrevrange::<String, _>("z", 0, 0).unwrap(), list(&["c"]));
+    assert_eq!(c.zrevrange_withscores::<String, _>("z", 0, -1).unwrap(), backwards);
+    assert_eq!(c.zrevrangebyscore::<String, _, _, _>("z", 3, 0, Some((1, 1))).unwrap(), list(&["a"]));
+    assert_eq!(c.zrevrangebyscore_withscores::<String, _, _, _>("z", "+inf", 0, None).unwrap(), backwards);
+    assert_eq!(c.zrangestore("part", "z", 0, 1, RangeOptions::default()).unwrap(), 2);
+
+    c.zadd("words", &[(0.0, "a"), (0.0, "b"), (0.0, "c"), (0.0, "d")]).unwrap();
+    assert_eq!(c.zlexcount("words", "[b", "+").unwrap(), 3);
+    assert_eq!(c.zrangebylex::<String, _, _, _>("words", "-", "(c", None).unwrap(), list(&["a", "b"]));
+    assert_eq!(c.zrevrangebylex::<String, _, _, _>("words", "+", "(b", Some((0, 1))).unwrap(), list(&["d"]));
+    assert_eq!(c.zremrangebylex("words", "[a", "[b").unwrap(), 2);
+
+    c.zadd("y", &[(10.0, "b"), (20.0, "d")]).unwrap();
+    let plain = CombineOptions::default();
+    let weighed = CombineOptions { weights: vec![2.0, 0.5], aggregate: Aggregate::Highest };
+    assert_eq!(c.zinter::<String, _>(&["z", "y"], plain.clone()).unwrap(), list(&["b"]));
+    assert_eq!(c.zinter_withscores::<String, _>(&["z", "y"], plain.clone()).unwrap(), scores(&[("b", 13.0)]));
+    assert_eq!(c.zinter_withscores::<String, _>(&["z", "y"], weighed.clone()).unwrap(), scores(&[("b", 6.0)]));
+    assert_eq!(c.zunion::<String, _>(&["z", "y"], plain.clone()).unwrap(), list(&["a", "b", "d", "c"]));
+    let union = scores(&[("a", 2.0), ("b", 6.0), ("d", 10.0), ("c", f64::INFINITY)]);
+    assert_eq!(c.zunion_withscores::<String, _>(&["z", "y"], weighed).unwrap(), union);
+    assert_eq!(c.zdiff::<String, _>(&["z", "y"]).unwrap(), list(&["a", "c"]));
+    assert_eq!(c.zdiff_withscores::<String, _>(&["y", "z"]).unwrap(), scores(&[("d", 20.0)]));
+    assert_eq!(c.zintercard(&["z", "y"], 0).unwrap(), 1);
+    assert_eq!(c.zinterstore("to", &["z", "y"], plain.clone()).unwrap(), 1);
+    assert_eq!(c.zunionstore("to", &["z", "y"], plain).unwrap(), 4);
+    assert_eq!(c.zdiffstore("to", &["z", "y"]).unwrap(), 2);
+
+    assert_eq!(c.zrandmember("y").unwrap().map(|member: String| member.len()), Some(1));
+    assert_eq!(c.zrandmember::<String, _>("none").unwrap(), None);
+    assert_eq!(c.zrandmember_count::<String, _>("y", -5).unwrap().len(), 5);
+    assert_eq!(c.zrandmember_withscores::<String, _>("y", 5).unwrap().len(), 2);
+    let step: (u64, Vec<(String, f64)>) = c.zscan("y", 0, ScanOptions::matching("b")).unwrap();
+    assert_eq!(step, (0, scores(&[("b", 10.0)])));
+
+    assert_eq!(c.zrem("z", &["c", "none"]).unwrap(), 1);
+    assert_eq!(c.zpopmin::<String, _>("z", 1).unwrap(), scores(&[("a", 1.0)]));
+    assert_eq!(c.zpopmax::<String, _>("z", 5).unwrap(), scores(&[("b", 3.0)]));
+    assert_eq!(c.zpopmax::<String, _>("z", 5).unwrap(), vec![]);
+    c.zadd("z", &[(1.0, "a"), (2.0, "b"), (3.0, "c"), (4.0, "d"), (5.0, "e"), (6.0, "f")]).unwrap();
+    let name = "z".to_string();
+    assert_eq!(c.bzpopmin(&["z"], 0.0).unwrap(), Some((name.clone(), "a".to_string(), 1.0)));
+    assert_eq!(c.bzpopmax(&["none", "z"], 0.0).unwrap(), Some((name.clone(), "f".to_string(), 6.0)));
+    assert_eq!(c.zmpop(&["z"], End::Lowest, 1).unwrap(), Some((name.clone(), scores(&[("b", 2.0)]))));
+    assert_eq!(c.bzmpop(0.0, &["z"], End::Highest, 1).unwrap(), Some((name, scores(&[("e", 5.0)]))));
+    assert_eq!(c.zmpop::<String, String, _>(&["none"], End::Lowest, 1).unwrap(), None);
+    assert_eq!(c.zremrangebyrank("z", 0, 0).unwrap(), 1);
+    assert_eq!(c.zremrangebyscore("z", "-inf", "+inf").unwrap(), 1);
+}
+
+fn places(c: &mut Client) {
+    let cities = [(13.361389, 38.115556, "Palermo"), (15.087269, 37.502669, "Catania")];
+    assert_eq!(c.geoadd("Sicily", When::Always, false, &cities).unwrap(), 2);
+    assert_eq!(c.geoadd("Sicily", When::New, true, &cities).unwrap(), 0);
+    let distance = c.geodist("Sicily", "Palermo", "Catania", Distance::Kilometers).unwrap().unwrap();
+    assert!((distance - 166.2742).abs() < 0.001);
+    assert_eq!(c.geodist("Sicily", "Palermo", "none", Distance::Miles).unwrap(), None);
+    assert_eq!(c.geohash("Sicily", &["Palermo", "none"]).unwrap(), vec![some("sqc8b49rny0"), None]);
+    let found = c.geopos("Sicily", &["Palermo", "none"]).unwrap();
+    assert!((found[0].unwrap().0 - 13.361389).abs() < 0.0001);
+    assert_eq!(found[1], None);
+
+    let nearest = RadiusOptions { order: Order::Ascending, count: Some(1), takes_any: false };
+    let around = c.georadius("Sicily", 15.0, 37.0, 200.0, Distance::Kilometers, nearest).unwrap();
+    assert_eq!(around, c.georadius_ro("Sicily", 15.0, 37.0, 200.0, Distance::Kilometers, nearest).unwrap());
+    assert_eq!((around.len(), around[0].member.as_slice()), (1, &b"Catania"[..]));
+    assert!((around[0].distance - 56.4413).abs() < 0.001);
+    assert!((around[0].position.1 - 37.502669).abs() < 0.0001);
+    assert_eq!(around[0].hash, 3479447370796909);
+    let all = RadiusOptions::default();
+    assert_eq!(c.georadiusbymember("Sicily", "Palermo", 200.0, Distance::Kilometers, all).unwrap().len(), 2);
+    assert_eq!(c.georadiusbymember_ro("Sicily", "Palermo", 100.0, Distance::Miles, all).unwrap().len(), 1);
+
+    let mut search = GeoSearch::new(
+        Center::At(15.0, 37.0),
+        Area::Box { width: 400.0, height: 400.0, unit: Distance::Kilometers },
+    );
+    search.order = Order::Descending;
+    let names: Vec<Vec<u8>> =
+        c.geosearch("Sicily", search.clone()).unwrap().into_iter().map(|found| found.member).collect();
+    assert_eq!(names, vec![b"Palermo".to_vec(), b"Catania".to_vec()]);
+    assert_eq!(c.geosearchstore("near", "Sicily", search, true).unwrap(), 2);
+    assert!((c.zscore("near", "Catania").unwrap().unwrap() - 56.4413).abs() < 0.001);
+    let area = Area::Circle { radius: 1000.0, unit: Distance::Feet };
+    let nearby = GeoSearch::new(Center::Member(b"Palermo".to_vec()), area);
+    let search = GeoSearch { count: Some(1), takes_any: true, ..nearby };
+    assert_eq!(c.geosearch("Sicily", search).unwrap().len(), 1);
+}
+
+fn logs(c: &mut Client) {
+    assert!(c.pfadd("p1", &["a", "b", "c"]).unwrap());
+    assert!(!c.pfadd("p1", &["a"]).unwrap());
+    c.pfadd("p2", &["c", "d"]).unwrap();
+    assert_eq!(c.pfcount(&["p1", "p2"]).unwrap(), 4);
+    c.pfmerge("p3", &["p1", "p2"]).unwrap();
+    assert_eq!(c.pfcount(&["p3"]).unwrap(), 4);
+}
+
+fn streams(c: &mut Client) {
+    let entry = |id: &str, value: &str| Entry {
+        id: id.to_string(),
+        fields: Some(vec![(b"f".to_vec(), value.as_bytes().to_vec())]),
+    };
+    assert_eq!(c.xadd("st", "1-1", &[("f", "a")]).unwrap(), "1-1");
+    assert_eq!(c.xadd("st", "2-1", &[("f", "b")]).unwrap(), "2-1");
+    assert!(c.xadd("st2", "*", &[("f", "b")]).unwrap().contains('-'));
+    let absent = XaddOptions { only_existing: true, trim: None };
+    assert_eq!(c.xadd_with("none", "*", &[("f", "b")], absent).unwrap(), None);
+    let trimmed = XaddOptions { only_existing: false, trim: Some(Trim::Length(3)) };
+    assert_eq!(c.xadd_with("st", "3-1", &[("f", "c")], trimmed).unwrap(), some("3-1"));
+    assert_eq!(c.xlen("st").unwrap(), 3);
+    assert_eq!(c.xrange("st", "-", "+", None).unwrap(), vec![entry("1-1", "a"), entry("2-1", "b"), entry("3-1", "c")]);
+    assert_eq!(c.xrevrange("st", "+", "-", Some(1)).unwrap(), vec![entry("3-1", "c")]);
+
+    let two = ReadOptions { count: Some(2), ..Default::default() };
+    let read: Vec<(String, Vec<Entry>)> = c.xread(&[("st", "1-1")], two).unwrap();
+    assert_eq!(read, vec![("st".to_string(), vec![entry("2-1", "b"), entry("3-1", "c")])]);
+    let read: Vec<(String, Vec<Entry>)> = c.xread(&[("st", "$")], two).unwrap();
+    assert_eq!(read, vec![]);
+    let brief = ReadOptions { block: Some(20), ..Default::default() };
+    let read: Vec<(String, Vec<Entry>)> = c.xread(&[("st", "$"), ("st2", "$")], brief).unwrap();
+    assert_eq!(read, vec![]);
+
+    c.xgroup_create("st", "g", "0", false).unwrap();
+    c.xgroup_create("made", "g", "$", true).unwrap();
+    assert_eq!(code(c.xgroup_create("st", "g", "0", false)), "BUSYGROUP");
+    assert!(c.xgroup_createconsumer("st", "g", "idler").unwrap());
+    let read: Vec<(String, Vec<Entry>)> = c.xreadgroup("g", "one", &[("st", ">")], two).unwrap();
+    assert_eq!(read, vec![("st".to_string(), vec![entry("1-1", "a"), entry("2-1", "b")])]);
+    let quick = ReadOptions { needs_no_ack: true, ..Default::default() };
+    let read: Vec<(String, Vec<Entry>)> = c.xreadgroup("g", "one", &[("st", ">")], quick).unwrap();
+    assert_eq!(read[0].1, vec![entry("3-1", "c")]);
+    let pending = c.xpending("st", "g").unwrap();
+    let expected = Pending { count: 2, first: some("1-1"), last: some("2-1"), consumers: vec![("one".to_string(), 2)] };
+    assert_eq!(pending, expected);
+    let nothing = Pending { count: 0, first: None, last: None, consumers: vec![] };
+    assert_eq!(c.xpending("made", "g").unwrap(), nothing);
+    let waiting = c.xpending_range("st", "g", 0, "-", "+", 10).unwrap();
+    assert_eq!((waiting.len(), waiting[1].id.as_str(), waiting[1].deliveries), (2, "2-1", 1));
+    assert_eq!(c.xpending_consumer("st", "g", 0, "-", "+", 10, "idler").unwrap(), vec![]);
+
+    let options = ClaimOptions { deliveries: Some(7), idle: Some(500), ..Default::default() };
+    assert_eq!(c.xclaim("st", "g", "two", 0, &["1-1"], options).unwrap(), vec![entry("1-1", "a")]);
+    let taken = c.xpending_consumer("st", "g", 400, "-", "+", 10, "two").unwrap();
+    assert_eq!((taken[0].consumer.as_str(), taken[0].deliveries), ("two", 7));
+    assert_eq!(c.xclaim_justid("st", "g", "two", 0, &["2-1"], ClaimOptions::default()).unwrap(), list(&["2-1"]));
+    // An entry that is deleted while a consumer has it.
+    assert_eq!(c.xdel("st", &["2-1", "9-9"]).unwrap(), 1);
+    let read: Vec<(String, Vec<Entry>)> = c.xreadgroup("g", "two", &[("st", "0")], two).unwrap();
+    assert_eq!(read[0].1, vec![entry("1-1", "a"), Entry { id: "2-1".to_string(), fields: None }]);
+    let claimed = c.xautoclaim("st", "g", "three", 0, "0", 10).unwrap();
+    let expected = Claimed { next: "0-0".to_string(), entries: vec![entry("1-1", "a")], deleted: list(&["2-1"]) };
+    assert_eq!(claimed, expected);
+    let ids = c.xautoclaim_justid("st", "g", "three", 0, "0", 10).unwrap();
+    assert_eq!(Vec::<String>::from_value(ids[1].clone()).unwrap(), list(&["1-1"]));
+
+    assert_eq!(c.xack("st", "g", &["1-1", "9-9"]).unwrap(), 1);
+    let about = c.xinfo_stream("st").unwrap();
+    assert_eq!(about["length"], Value::Integer(2));
+    assert!(c.xinfo_stream_full("st", 1).unwrap().contains_key("entries"));
+    assert_eq!(c.xinfo_groups("st").unwrap()[0]["consumers"], Value::Integer(4));
+    assert_eq!(c.xinfo_consumers("st", "g").unwrap().len(), 4);
+    c.xgroup_setid("st", "g", "0").unwrap();
+    assert_eq!(c.xgroup_delconsumer("st", "g", "three").unwrap(), 0);
+    assert!(c.xgroup_destroy("st", "g").unwrap());
+    assert!(!c.xgroup_destroy("st", "g").unwrap());
+    c.xsetid("st", "50-1").unwrap();
+    assert_eq!(c.xtrim("st", Trim::From("3-1".to_string())).unwrap(), 1);
+    assert_eq!(c.xtrim("st", Trim::AboutLength(1000)).unwrap(), 0);
+    assert_eq!(c.xtrim("st", Trim::AboutFrom("0-1".to_string())).unwrap(), 0);
+}
+
+fn scripts(c: &mut Client, options: &Options) {
+    let give = "return {KEYS[1], ARGV[1], 7}";
+    let answer: (String, String, i64) = c.eval(give, &["k"], &["v"]).unwrap();
+    assert_eq!(answer, ("k".to_string(), "v".to_string(), 7));
+    let same: (String, String, i64) = c.eval_ro(give, &["k"], &["v"]).unwrap();
+    assert_eq!(answer, same);
+    assert!(c.eval_ro::<(), _, _>("return redis.call('set', KEYS[1], 1)", &["k"], &[""]).is_err());
+    let hash = c.script_load(give).unwrap();
+    assert_eq!(c.evalsha::<(String, String, i64), _, _>(&hash, &["k"], &["v"]).unwrap(), answer);
+    assert_eq!(c.evalsha_ro::<(String, String, i64), _, _>(&hash, &["k"], &["v"]).unwrap(), answer);
+    let unknown = "0".repeat(40);
+    assert_eq!(c.script_exists(&[&hash, &unknown]).unwrap(), vec![true, false]);
+
+    let script = Script::load(c, "return tonumber(ARGV[1]) * 2").unwrap();
+    let no_keys: [&str; 0] = [];
+    assert_eq!(script.run::<i64, _, _, _>(c, &no_keys, &[21]).unwrap(), 42);
+    c.script_flush(Flush::Now).unwrap();
+    assert_eq!(code(c.evalsha::<i64, _, _>(script.hash(), &no_keys, &[21])), "NOSCRIPT");
+    // The server gets it again, and knows it from then on.
+    assert_eq!(script.run::<i64, _, _, _>(c, &no_keys, &[4]).unwrap(), 8);
+    assert_eq!(c.script_exists(&[script.hash()]).unwrap(), vec![true]);
+
+    let library = "#!lua name=lib\n\
+        redis.register_function('put', function(k, a) return redis.call('set', k[1], a[1]) end)\n\
+        redis.register_function{function_name='look', callback=function(k) return redis.call('get', k[1]) end, \
+        flags={'no-writes'}}\nredis.register_function{function_name='spin', callback=function() while true do end end, \
+        flags={'no-writes'}}";
+    c.function_flush(Flush::Default).unwrap();
+    assert_eq!(c.function_load(library, false).unwrap(), "lib");
+    assert!(c.function_load(library, false).is_err());
+    c.function_load(library, true).unwrap();
+    c.fcall::<(), _, _>("put", &["fk"], &["fv"]).unwrap();
+    assert_eq!(c.fcall_ro::<String, _, &str>("look", &["fk"], &[]).unwrap(), "fv");
+    let about = c.function_list(Some("lib"), true).unwrap();
+    assert_eq!(String::from_value(about[0]["library_code"].clone()).unwrap(), library);
+    let dumped = c.function_dump().unwrap();
+    c.function_delete("lib").unwrap();
+    assert!(c.function_list(None, false).unwrap().is_empty());
+    c.function_restore(&dumped, Restore::Replace).unwrap();
+    assert_eq!(c.function_list(None, false).unwrap().len(), 1);
+    assert!(c.function_stats().unwrap().contains_key("engines"));
+
+    // Nothing to stop, and then something.
+    assert_eq!(code(c.script_kill()), "NOTBUSY");
+    assert_eq!(code(c.function_kill()), "NOTBUSY");
+    c.config_set(&[("busy-reply-threshold", "50")]).unwrap();
+    for is_function in [false, true] {
+        let mut runner = Client::connect(options).unwrap();
+        let runs = thread::spawn(move || {
+            let nothing: [&str; 0] = [];
+            if is_function {
+                runner.fcall_ro::<(), _, _>("spin", &nothing, &nothing)
+            } else {
+                runner.eval::<(), _, _>("while true do end", &nothing, &nothing)
+            }
+        });
+        thread::sleep(SECOND / 4);
+        assert_eq!(code(c.ping()), "BUSY");
+        if is_function { c.function_kill().unwrap() } else { c.script_kill().unwrap() }
+        assert!(runs.join().unwrap().is_err());
+    }
+}
+
+fn pipelines(c: &mut Client) {
+    c.del(&["pn", "ps"]).unwrap();
+    let all: ((), Option<String>, i64, Vec<String>) =
+        pipe().set("ps", "x").get("ps").incrby("pn", 5).lrange("none", 0, -1).query(c).unwrap();
+    assert_eq!(all, ((), some("x"), 5, vec![]));
+    let done: Option<(i64, i64)> = pipe().incr("pn").incr("pn").transaction(c).unwrap();
+    assert_eq!(done, Some((6, 7)));
+    let replies = pipe().incr("ps").incr("pn").execute(c).unwrap();
+    assert!(matches!(&replies[0], Value::Error(_)));
+    assert_eq!(replies[1], Value::Integer(8));
+    assert!(pipe().incr("ps").incr("pn").query::<(i64, i64), _>(c).is_err());
+
+    c.watch(&["pn"]).unwrap();
+    c.unwatch().unwrap();
+    c.watch(&["pn"]).unwrap();
+    c.set("pn", "1").unwrap();
+    assert_eq!(pipe().incr("pn").transaction::<(i64,), _>(c).unwrap(), None);
+    assert_eq!(code(c.transaction(&[cmd("NONSENSE")])), "ERR");
+    c.ping().unwrap();
+    c.command(&cmd("MULTI")).unwrap();
+    c.command(&cmd("DISCARD")).unwrap();
+}
+
+fn messages(c: &mut Client, options: &Options) {
+    let mut subscriber = Subscriber::connect(options).unwrap();
+    subscriber.subscribe(&["news", "sport"]).unwrap();
+    subscriber.psubscribe(&["w*"]).unwrap();
+    subscriber.ssubscribe(&["shard"]).unwrap();
+    assert_eq!(sorted(c.pubsub_channels("*").unwrap()), list(&["news", "sport"]));
+    assert_eq!(c.pubsub_numpat().unwrap(), 1);
+    assert_eq!(c.pubsub_numsub(&["news", "none"]).unwrap(), vec![("news".to_string(), 1), ("none".to_string(), 0)]);
+    assert_eq!(c.pubsub_shardchannels::<String, _>("*").unwrap(), list(&["shard"]));
+    assert_eq!(c.pubsub_shardnumsub(&["shard"]).unwrap(), vec![("shard".to_string(), 1)]);
+
+    assert_eq!(c.publish("news", "n").unwrap(), 1);
+    assert_eq!(c.publish("weather", "w").unwrap(), 1);
+    assert_eq!(c.spublish("shard", "s").unwrap(), 1);
+    let message = |channel: &str, pattern: Option<&str>, payload: &str| Message {
+        channel: channel.as_bytes().to_vec(),
+        pattern: pattern.map(|pattern| pattern.as_bytes().to_vec()),
+        payload: payload.as_bytes().to_vec(),
+    };
+    subscriber.ping().unwrap();
+    assert_eq!(subscriber.next().unwrap(), message("news", None, "n"));
+    assert_eq!(subscriber.next().unwrap(), message("weather", Some("w*"), "w"));
+    assert_eq!(subscriber.next_within(SECOND).unwrap(), Some(message("shard", None, "s")));
+
+    subscriber.reconnect().unwrap();
+    c.publish("sport", "again").unwrap();
+    assert_eq!(subscriber.next().unwrap(), message("sport", None, "again"));
+    let nothing: [&str; 0] = [];
+    subscriber.unsubscribe(&["news"]).unwrap();
+    subscriber.unsubscribe(&nothing).unwrap();
+    subscriber.punsubscribe(&nothing).unwrap();
+    subscriber.sunsubscribe(&["shard"]).unwrap();
+    assert_eq!(c.publish("news", "n").unwrap() + c.publish("weather", "w").unwrap(), 0);
+    assert_eq!(subscriber.next_within(SECOND / 20).unwrap(), None);
+}
+
+fn connections(c: &mut Client, options: &Options) {
+    c.ping().unwrap();
+    assert_eq!(c.ping_with::<String, _>("hi").unwrap(), "hi");
+    assert_eq!(c.echo::<String, _>("ho").unwrap(), "ho");
+    c.select(3).unwrap();
+    assert_eq!(c.dbsize().unwrap(), 0);
+    c.select(0).unwrap();
+    assert_eq!(c.client_getname().unwrap(), None);
+    c.client_setname("tester").unwrap();
+    assert_eq!(c.client_getname().unwrap(), some("tester"));
+    let named = Options { name: some("other"), database: 2, ..options.clone() };
+    let mut other = Client::connect(&named).unwrap();
+    let info = other.client_info().unwrap();
+    assert_eq!((info.get("name"), info.get("db")), (Some("other"), Some("2")));
+
+    let (mine, others) = (c.client_id().unwrap(), other.client_id().unwrap());
+    assert_eq!(c.client_list_id(&[mine, others]).unwrap().0.len(), 2);
+    assert!(c.client_list().unwrap().0.iter().any(|client| client.get("name") == Some("tester")));
+    assert!(c.client_list_type("normal").unwrap().0.len() >= 2);
+    c.client_no_evict(true).unwrap();
+    c.client_no_evict(false).unwrap();
+    assert_eq!(c.client_getredir().unwrap(), -1);
+    let tracking = TrackingOptions { redirect: Some(others), opts_in: true, ..Default::default() };
+    c.client_tracking(true, tracking).unwrap();
+    c.client_caching(true).unwrap();
+    assert_eq!(c.client_getredir().unwrap(), others);
+    assert_eq!(c.client_trackinginfo().unwrap()["redirect"], Value::Integer(others));
+    c.client_tracking(false, TrackingOptions::default()).unwrap();
+
+    c.client_pause(10_000, Pause::Writes).unwrap();
+    assert_eq!(c.get::<String, _>("none").unwrap(), None);
+    c.client_unpause().unwrap();
+    c.set("unpaused", "1").unwrap();
+
+    assert!(!c.client_unblock(others, Unblock::AsTimeout).unwrap());
+    let waits = thread::spawn(move || other.blpop::<String, String, _>(&["nobody"], 0.0));
+    thread::sleep(SECOND / 10);
+    assert!(c.client_unblock(others, Unblock::AsError).unwrap());
+    assert_eq!(code(waits.join().unwrap()), "UNBLOCKED");
+    let mut victim = Client::connect(options).unwrap();
+    let id = victim.client_id().unwrap();
+    assert_eq!(c.client_kill(KillOptions { id: Some(id), ..Default::default() }).unwrap(), 1);
+    assert!(matches!(victim.ping(), Err(Error::Io(_))));
+    assert!(matches!(victim.ping(), Err(Error::Closed)));
+}
+
+fn users(c: &mut Client, options: &Options) {
+    c.acl_setuser("reader", &["on", ">secret", "~r:*", "+get", "+hello", "+auth", "+ping"]).unwrap();
+    assert_eq!(c.acl_whoami().unwrap(), "default");
+    assert_eq!(sorted(c.acl_users().unwrap()), list(&["default", "reader"]));
+    assert_eq!(c.acl_list().unwrap().len(), 2);
+    assert!(c.acl_getuser("reader").unwrap().unwrap().contains_key("flags"));
+    assert_eq!(c.acl_getuser("none").unwrap(), None);
+    assert_eq!(c.acl_dryrun("reader", &["GET", "r:1"]).unwrap(), "OK");
+    assert_ne!(c.acl_dryrun("reader", &["SET", "r:1", "x"]).unwrap(), "OK");
+    assert!(c.acl_cat().unwrap().contains(&"string".to_string()));
+    assert!(c.acl_cat_of("string").unwrap().contains(&"get".to_string()));
+    assert_eq!(c.acl_genpass(None).unwrap().len(), 64);
+    assert_eq!(c.acl_genpass(Some(16)).unwrap().len(), 4);
+
+    let login = Options { user: some("reader"), password: some("secret"), ..options.clone() };
+    let mut reader = Client::connect(&login).unwrap();
+    assert_eq!(reader.get::<String, _>("r:1").unwrap(), None);
+    assert_eq!(code(reader.get::<String, _>("other")), "NOPERM");
+    let wrong = Options { password: some("guess"), ..login };
+    assert_eq!(code(Client::connect(&wrong)), "WRONGPASS");
+    c.acl_log_reset().unwrap();
+    assert_eq!(code(c.auth(Some("reader"), "guess")), "WRONGPASS");
+    assert_eq!(c.acl_log(Some(5)).unwrap().len(), 1);
+    assert_eq!(c.acl_log(None).unwrap().len(), 1);
+    c.acl_save().unwrap();
+    assert_eq!(c.acl_deluser(&["reader", "none"]).unwrap(), 1);
+    c.acl_load().unwrap();
+    assert_eq!(c.acl_deluser(&["reader"]).unwrap(), 1);
+    c.acl_save().unwrap();
+}
+
+fn server(c: &mut Client) {
+    assert_eq!(c.info().unwrap().get("redis_mode"), Some("standalone"));
+    assert_eq!(c.info_of(&["clients"]).unwrap().get("redis_mode"), None);
+    c.config_set(&[("latency-monitor-threshold", "1"), ("slowlog-log-slower-than", "0")]).unwrap();
+    assert_eq!(c.config_get(&["latency-monitor-*"]).unwrap()["latency-monitor-threshold"], "1");
+    c.config_rewrite().unwrap();
+    c.debug(&["SLEEP", "0.01"]).unwrap();
+    assert!(c.latency_latest().unwrap().iter().any(|event| event.0 == "command" && event.2 >= 10));
+    assert!(!c.latency_history("command").unwrap().is_empty());
+    assert!(c.latency_graph("command").unwrap().contains("command"));
+    assert!(!c.latency_doctor().unwrap().is_empty());
+    assert!(c.latency_histogram(&["set"]).unwrap().contains_key("set"));
+    assert!(c.latency_reset(&["command"]).unwrap() <= 1);
+    assert!(c.slowlog_len().unwrap() > 0);
+    let slow = c.slowlog_get(Some(100)).unwrap();
+    assert!(slow.iter().any(|slow| slow.words == vec![b"DEBUG".to_vec(), b"SLEEP".to_vec(), b"0.01".to_vec()]));
+    assert!(!c.slowlog_get(None).unwrap().is_empty());
+    c.config_set(&[("slowlog-log-slower-than", "-1")]).unwrap();
+    c.slowlog_reset().unwrap();
+    assert_eq!(c.slowlog_len().unwrap(), 0);
+
+    let names = c.command_list().unwrap();
+    assert!(names.contains(&"get".to_string()));
+    assert!(c.command_count().unwrap() > 200);
+    assert!(c.command_all().unwrap().len() > 200);
+    assert_eq!(c.command_info(&["get", "none"]).unwrap()[1], Value::Null);
+    assert!(c.command_docs(&["get"]).unwrap().contains_key("get"));
+    let command = cmd("MSET").arg("a").arg("1").arg("b").arg("2");
+    assert_eq!(c.command_getkeys::<String>(&command).unwrap(), list(&["a", "b"]));
+    let flagged: Vec<(String, Vec<String>)> = c.command_getkeysandflags(&command).unwrap();
+    assert_eq!((flagged.len(), flagged[0].0.as_str()), (2, "a"));
+
+    c.set("used", "1").unwrap();
+    assert!(c.memory_usage("used", Some(0)).unwrap().unwrap() > 0);
+    assert_eq!(c.memory_usage("none", None).unwrap(), None);
+    assert!(c.memory_stats().unwrap().contains_key("peak.allocated"));
+    assert!(!c.memory_doctor().unwrap().is_empty());
+    assert!(!c.memory_malloc_stats().unwrap().is_empty());
+    c.memory_purge().unwrap();
+    assert!(c.module_list().unwrap().is_empty());
+    assert_eq!(code(c.module_load("/none", &["x"])), "ERR");
+    assert_eq!(code(c.module_loadex("/none", &[("a", "b")], &["x"])), "ERR");
+    assert_eq!(code(c.module_unload("none")), "ERR");
+    assert!(c.lolwut(Some(5)).unwrap().contains("Redis ver"));
+    assert!(c.lolwut(None).unwrap().contains("Redis ver"));
+
+    let (seconds, micros) = c.time().unwrap();
+    let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs() as i64;
+    assert!((now - seconds).abs() <= 1 && micros < 1_000_000);
+    c.save().unwrap();
+    assert!((c.lastsave().unwrap() - now).abs() <= 2);
+    assert!(c.bgsave(false).unwrap().contains("started"));
+    // Not while the save runs.
+    assert!(c.bgrewriteaof().unwrap().contains("rewriting"));
+    let start = Instant::now();
+    loop {
+        let info = c.info_of(&["persistence"]).unwrap();
+        if info.get("rdb_bgsave_in_progress") == Some("0") && info.get("aof_rewrite_in_progress") == Some("0") {
+            break;
+        }
+        assert!(start.elapsed() < SECOND * 10);
+        thread::sleep(SECOND / 50);
+    }
+
+    assert_eq!(c.role().unwrap()[0], Value::Bytes(b"master".to_vec()));
+    c.select(5).unwrap();
+    c.set("five", "1").unwrap();
+    c.swapdb(5, 6).unwrap();
+    assert_eq!(c.dbsize().unwrap(), 0);
+    c.select(6).unwrap();
+    assert_eq!(c.dbsize().unwrap(), 1);
+    c.flushdb(Flush::Default).unwrap();
+    c.select(0).unwrap();
+}
+
+/// The server may take longer than the client's own patience when it was asked to.
+fn waits(c: &mut Client, options: &Options) {
+    let hasty = Options { timeout: Some(SECOND / 5), ..options.clone() };
+    let mut client = Client::connect(&hasty).unwrap();
+    let start = Instant::now();
+    assert_eq!(client.blpop::<String, String, _>(&["nobody"], 0.5).unwrap(), None);
+    assert!(start.elapsed() >= SECOND / 2);
+    let blocks = ReadOptions { block: Some(400), ..Default::default() };
+    assert_eq!(client.xread::<String, _, _>(&[("nobody", "$")], blocks).unwrap(), vec![]);
+    client.xgroup_create("odd", "block", "$", true).unwrap();
+    let read: Vec<(String, Vec<Entry>)> = client.xreadgroup("block", "streams", &[("odd", ">")], blocks).unwrap();
+    assert_eq!(read, vec![]);
+    let waits = thread::spawn(move || client.blpop::<String, i64, _>(&["somebody"], 0.0));
+    thread::sleep(SECOND / 2);
+    c.rpush("somebody", &[5]).unwrap();
+    assert_eq!(waits.join().unwrap().unwrap(), Some(("somebody".to_string(), 5)));
+
+    let mut client = Client::connect(&hasty).unwrap();
+    assert!(matches!(client.command(&cmd("DEBUG").arg("SLEEP").arg("0.4")), Err(Error::Io(_))));
+    assert!(matches!(client.ping(), Err(Error::Closed)));
+    thread::sleep(SECOND / 4);
+}
+
+fn scans(c: &mut Client) {
+    c.flushdb(Flush::Now).unwrap();
+    let names: Vec<String> = (0..500).map(|i| format!("scan:{i:03}")).collect();
+    let mut all = pipe();
+    for name in &names {
+        all.set(name, "1").hset("sh", &[(name, "v")]).sadd("ss", &[name]).zadd("sz", &[(2.0, name)]);
+    }
+    all.execute(c).unwrap();
+    let few = ScanOptions { count: Some(20), ..ScanOptions::matching("scan:*") };
+    let found: BTreeSet<String> = c.scan_all(few.clone()).map(|key| key.unwrap()).collect();
+    assert!(found.iter().eq(names.iter()));
+    let fields: BTreeMap<String, String> = c.hscan_all("sh", few.clone()).map(|field| field.unwrap()).collect();
+    assert_eq!((fields.len(), fields["scan:007"].as_str()), (500, "v"));
+    let members: BTreeSet<String> = c.sscan_all("ss", few.clone()).map(|member| member.unwrap()).collect();
+    assert_eq!(members.len(), 500);
+    let ranked: BTreeMap<String, String> = c.zscan_all("sz", few).map(|member| member.unwrap()).collect();
+    assert_eq!((ranked.len(), ranked["scan:499"].as_str()), (500, "2"));
+    assert!(c.sscan_all::<String, _>("sh", ScanOptions::default()).next().unwrap().is_err());
+}
+
+fn locks(c: &mut Client) {
+    let lock = Lock::acquire(c, "lock", SECOND * 10, Duration::ZERO).unwrap().unwrap();
+    assert!(Lock::acquire(c, "lock", SECOND, SECOND / 10).unwrap().is_none());
+    assert!(lock.extend(c, SECOND * 60).unwrap());
+    assert!(matches!(c.ttl("lock").unwrap(), Ttl::Is(59..=60)));
+    assert!(lock.release(c).unwrap());
+    // Once it has ended by itself, the first holder can't release the second one's.
+    let first = Lock::acquire(c, "lock", SECOND / 10, Duration::ZERO).unwrap().unwrap();
+    let second = Lock::acquire(c, "lock", SECOND * 10, SECOND * 2).unwrap().unwrap();
+    assert!(!first.extend(c, SECOND).unwrap());
+    assert!(!first.release(c).unwrap());
+    assert!(second.release(c).unwrap());
+}
+
+fn monitors(c: &mut Client, options: &Options) {
+    let mut monitor = Monitor::connect(options).unwrap();
+    c.set("seen", &b"a \"\\\n\x00\xff"[..]).unwrap();
+    let seen = monitor.next(Some(SECOND)).unwrap().unwrap();
+    assert_eq!(seen.words, vec![b"SET".to_vec(), b"seen".to_vec(), b"a \"\\\n\x00\xff".to_vec()]);
+    assert_eq!(seen.database, 0);
+    assert!(seen.source.starts_with("127.0.0.1:"));
+    assert_eq!(monitor.next(Some(SECOND / 20)).unwrap(), None);
+}
+
+fn replicas(c: &mut Client, options: &Options, other: &Options) {
+    let mut replica = Client::connect(other).unwrap();
+    let (host, port) = place(options);
+    assert_eq!(code(c.failover(FailoverOptions::default())), "ERR");
+    assert_eq!(code(c.failover_abort()), "ERR");
+    replica.slaveof(&host, port).unwrap();
+    until("the replica follows", || {
+        replica.info_of(&["replication"]).unwrap().get("master_link_status") == Some("up")
+    });
+    c.set("copied", "1").unwrap();
+    assert_eq!(c.wait(1, 5000).unwrap(), 1);
+    assert_eq!(replica.get("copied").unwrap(), some("1"));
+    assert_eq!(code(replica.set("copied", "2")), "READONLY");
+
+    let (other_host, other_port) = place(other);
+    let options = FailoverOptions { to: Some((other_host.clone(), other_port)), is_forced: false, timeout: None };
+    c.failover(options).unwrap();
+    until("the replica takes over", || replica.role().unwrap()[0] == Value::Bytes(b"master".to_vec()));
+    until("the master steps down", || c.role().unwrap()[0] == Value::Bytes(b"slave".to_vec()));
+    c.replicaof_no_one().unwrap();
+    replica.replicaof(&host, port).unwrap();
+    replica.replicaof_no_one().unwrap();
+    replica.set("copied", "2").unwrap();
+    c.slaveof(&other_host, other_port).unwrap();
+    c.replicaof_no_one().unwrap();
+}
+
+fn until(what: &str, mut is_so: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while !is_so() {
+        assert!(start.elapsed() < SECOND * 20, "{what}");
+        thread::sleep(SECOND / 50);
+    }
+}
+
+fn caches(options: &Options) {
+    let mut writer = Client::connect(options).unwrap();
+    writer.set("cached", "1").unwrap();
+    let mut client = Cached::connect(options, 3).unwrap();
+    for _ in 0..5 {
+        assert_eq!(client.get("cached").unwrap(), Some(1));
+    }
+    assert_eq!(client.hits(), 4);
+    writer.set("cached", "2").unwrap();
+    until("the change arrives", || client.get("cached").unwrap() == Some(2));
+    // Its own changes count too.
+    client.set("cached", "3").unwrap();
+    until("the own change arrives", || client.get("cached").unwrap() == Some(3));
+    let hits = client.hits();
+    for i in 0..10 {
+        client.get::<i64, _>(format!("cached:{i}")).unwrap();
+    }
+    client.get::<i64, _>("cached").unwrap();
+    client.srandmember::<String, _>("none").unwrap();
+    client.srandmember::<String, _>("none").unwrap();
+    assert_eq!(client.hits(), hits);
+    client.get::<i64, _>("cached").unwrap();
+    assert_eq!(client.hits(), hits + 1);
+    writer.flushall(Flush::Now).unwrap();
+    until("the flush arrives", || client.get::<i64, _>("cached").unwrap().is_none());
+    assert!(Cached::connect(&Options { protocol: Protocol::Resp2, ..options.clone() }, 3).is_err());
+}
+
+fn sockets(path: &str) {
+    let mut client = Client::connect(&Options::unix(path)).unwrap();
+    client.set("by socket", "1").unwrap();
+    assert_eq!(client.get("by socket").unwrap(), Some(1));
+    let mut client = Client::open(&format!("unix://{path}?db=4")).unwrap();
+    assert_eq!(client.dbsize().unwrap(), 0);
+}
+
+fn coverage(c: &mut Client) {
+    let stats = c.info_of(&["commandstats"]).unwrap();
+    let names = c.command_list().unwrap();
+    let uncalled: Vec<&String> = names
+        .iter()
+        // `config` can't be called, but `config|get` can.
+        .filter(|name| !names.iter().any(|other| other.starts_with(&format!("{name}|"))))
+        .filter(|name| stats.get(&format!("cmdstat_{name}")).is_none())
+        .filter(|name| !UNCALLED.contains(&name.as_str()) && !name.ends_with("|help") && !name.starts_with("cluster"))
+        .collect();
+    assert!(uncalled.is_empty(), "never called: {uncalled:?}");
+}
