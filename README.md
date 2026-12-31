@@ -51,8 +51,26 @@ Any executor can run its futures. The library has a small one of its own: `block
 A thread that the library starts waits for all sockets, and each new connection takes a thread until it is made.
 
 A future can be dropped at any time. If its command was already on the way, that connection is closed, so its reply
-can't reach anybody else. Commands take turns on a connection, so tasks that run at the same time need one each, or a
-`Pool`.
+can't reach anybody else. Commands take turns on a `Client`, so tasks that run at the same time need one each, a `Pool`,
+or a `Shared` connection.
+
+`Shared` is one connection for any number of tasks and threads at once. Its commands don't borrow it, and those that are
+asked for at the same time are sent together.
+
+```rust
+use redis::asynchronous::Shared;
+
+let shared = Shared::open("redis://localhost").await?;
+let counts = join_all(vec![shared.incr("a"), shared.incr("b"), shared.incr("c")]).await;
+
+let mut mine = shared.clone();   // The same connection, for a pipeline or another task.
+let (a, b): (i64, i64) = pipe().incr("a").incr("b").query_async(&mut mine).await?;
+```
+
+If one of its commands is dropped, the others go on, and the reply is thrown away when it comes. If the connection
+fails, every command that waits for a reply gets the error, and the next one makes a new connection. Commands that would
+change the connection for the others, such as `SELECT` and `WATCH`, are refused, and so are those that hold it up, such
+as `BLPOP`. Transactions work.
 
 A function for any kind of connection takes a `&mut C` with `C: redis::asynchronous::Connection`. It can `query` with
 `cmd`, or with a pipeline, which has every command as a method.
@@ -105,7 +123,7 @@ Rattle's prover checks these each time that the library is built:
 - `encode` writes exactly the bytes of the command that it was given, whatever its arguments hold. See
   [specs/Wire.antt](specs/Wire.antt).
 - `Ledger` numbers replies in the order of their commands, gives out no number twice, and gives none after it is
-  closed.
+  closed. That holds too when commands are sent before earlier ones have their replies, as `Shared` does.
 - `Scanner` finds the exact end of a reply, however its bytes are split between reads and whatever comes after them. It
   never waits for more once the whole reply is there, and never refuses a valid one of up to 2^40 bytes. See
   [specs/Reply.antt](specs/Reply.antt).
@@ -134,9 +152,9 @@ about 8 minutes for this library. `--unproved` leaves the proofs out, and takes 
 
 `tests/run.sh` checks the client against a small stand-in for Redis that can also misbehave. If there is a
 `redis-server`, or `REDIS_SERVER` names one, it also runs every command in RESP3 and RESP2, moves a slot of a cluster
-that is in use, fails over with and without Sentinel, drops async commands at random moments, and uses TLS with right
-and wrong certificates. Those servers are its own, on ports from 17000 on. They load the modules in `REDIS_MODULES`, or
-else `/usr/lib/redis/modules`, if there are any. It passes with Redis 7.0.15 and 8.12.2.
+that is in use, fails over with and without Sentinel, drops async commands at random moments, loses shared connections,
+and uses TLS with right and wrong certificates. Those servers are its own, on ports from 17000 on. They load the modules
+in `REDIS_MODULES`, or else `/usr/lib/redis/modules`, if there are any. It passes with Redis 7.0.15 and 8.12.2.
 
 ## License
 
