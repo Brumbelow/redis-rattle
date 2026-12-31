@@ -1,8 +1,8 @@
 //! A Redis client.
 //!
 //! `Client` is one connection, `Pool` shares several between threads, `Cluster` talks to a whole cluster, `Cached`
-//! remembers replies, and `Subscriber` receives published messages. `Commands` has a method for each command, and
-//! `Pipeline` sends several together.
+//! remembers replies, `Subscriber` receives published messages, and `Debugger` steps through Lua scripts. `Commands` has a method for each
+//! command, and `Pipeline` sends several together.
 
 #![dialect(Rust)]
 
@@ -13,6 +13,7 @@ mod cluster;
 mod command;
 mod commands;
 mod connection;
+mod debugger;
 mod encode;
 mod error;
 mod found;
@@ -44,6 +45,7 @@ pub use cluster::Cluster;
 pub use command::{Argument, Arguments, Command, cmd};
 pub use commands::Commands;
 pub use connection::Connection;
+pub use debugger::{DebugMode, DebugState, Debugger, SourceLine};
 pub use encode::encode;
 pub use error::{Error, Result};
 pub use found::{

@@ -1,0 +1,292 @@
+//! Redis's debugger of Lua scripts.
+
+#![dialect(Rust)]
+
+use crate::client::Client;
+use crate::command::{Argument, Command, cmd};
+use crate::encode::encode;
+use crate::error::{Error, Result};
+use crate::from_value::FromValue;
+use crate::options::Options;
+use crate::value::Value;
+use std::io::ErrorKind;
+use std::time::Duration;
+
+/// What the server's debugger takes at most, but for the script itself.
+const MOST_WORDS: usize = 1024;
+const MOST_WORD_BYTES: usize = 1024;
+const MOST_BYTES: usize = 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum DebugMode {
+    /// The script runs in a copy of the server, and what it changes is lost.
+    Forked,
+    /// The script runs in the server itself, which answers nobody else until it ends. Its changes stay.
+    Synchronous,
+}
+
+/// Where a script is.
+#[derive(Clone, Debug, PartialEq)]
+pub enum DebugState {
+    /// It is about to run this line.
+    Stopped { line: usize, reason: String },
+    /// It has ended, with this reply.
+    Done(Value),
+    /// It has ended, with this error.
+    Failed(String),
+}
+
+/// A line of a script.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SourceLine {
+    pub number: usize,
+    pub text: String,
+    /// Whether the script is about to run it.
+    pub is_current: bool,
+    pub has_breakpoint: bool,
+}
+
+/// A script that stops at its first line, and then goes on as it is told. Values come as the text that the server makes
+/// of them. If it is dropped, a synchronous script runs to its end.
+pub struct Debugger {
+    client: Client,
+    timeout: Option<Duration>,
+    notes: Vec<String>,
+}
+
+impl Debugger {
+    /// Starts a script on a connection of its own. One that isn't valid Lua has failed already.
+    pub fn start<K: Argument, V: Argument>(
+        options: &Options,
+        mode: DebugMode,
+        code: &str,
+        keys: &[K],
+        arguments: &[V],
+    ) -> Result<(Debugger, DebugState)> {
+        let mut debugger =
+            Debugger { client: Client::connect(options)?, timeout: options.timeout, notes: Vec::new() };
+        let word = match mode {
+            DebugMode::Forked => "YES",
+            DebugMode::Synchronous => "SYNC",
+        };
+        debugger.client.announce(&cmd("SCRIPT").arg("DEBUG").arg(word))?;
+        match debugger.answer()? {
+            Value::Status(text) if text == "OK" => {}
+            _ => return Err(Error::Protocol("no answer to SCRIPT DEBUG")),
+        }
+        let state = debugger.go(&cmd("EVAL").arg(code).counted(keys).args(arguments))?;
+        Ok((debugger, state))
+    }
+
+    /// Runs the current line.
+    pub fn step(&mut self) -> Result<DebugState> {
+        self.go(&cmd("step"))
+    }
+
+    /// Runs to the next breakpoint, `redis.breakpoint()` or the end.
+    pub fn resume(&mut self) -> Result<DebugState> {
+        self.go(&cmd("continue"))
+    }
+
+    /// Ends the script. What a synchronous one has changed stays.
+    pub fn abort(mut self) -> Result<()> {
+        self.go(&cmd("abort"))?;
+        Ok(())
+    }
+
+    /// The whole script.
+    pub fn source(&mut self) -> Result<Vec<SourceLine>> {
+        self.lines_of(&cmd("whole"))
+    }
+
+    /// The lines from `around` before a line to `around` behind it.
+    pub fn list(&mut self, line: usize, around: usize) -> Result<Vec<SourceLine>> {
+        self.lines_of(&cmd("list").arg(line).arg(around))
+    }
+
+    /// Says whether the script has such a line.
+    pub fn add_breakpoint(&mut self, line: usize) -> Result<bool> {
+        // 0 would remove them all.
+        Ok(line != 0 && !self.lines_of(&cmd("break").arg(line))?.is_empty())
+    }
+
+    /// Says whether there was one.
+    pub fn remove_breakpoint(&mut self, line: usize) -> Result<bool> {
+        let answer = self.ask(&cmd("break").arg(format!("-{line}")))?;
+        Ok(line != 0 && answer.iter().any(|line| line == "Breakpoint removed."))
+    }
+
+    pub fn remove_breakpoints(&mut self) -> Result<()> {
+        self.ask(&cmd("break").arg(0))?;
+        Ok(())
+    }
+
+    pub fn breakpoints(&mut self) -> Result<Vec<SourceLine>> {
+        self.lines_of(&cmd("break"))
+    }
+
+    /// The local variables and their values.
+    pub fn locals(&mut self) -> Result<Vec<(String, String)>> {
+        let mut locals = Vec::new();
+        for line in self.ask(&cmd("print"))? {
+            match line.strip_prefix("<value> ").and_then(|line| line.split_once(" = ")) {
+                Some((name, value)) => locals.push((name.to_string(), value.to_string())),
+                None => self.note(line),
+            }
+        }
+        Ok(locals)
+    }
+
+    /// The value of a local variable, `KEYS` or `ARGV`, or None if there is no such variable.
+    pub fn print(&mut self, name: &str) -> Result<Option<String>> {
+        let answer = self.ask(&cmd("print").arg(name))?;
+        Ok(self.tagged(answer, "<value> "))
+    }
+
+    /// The functions that the script is in, innermost first, each with the line that it is at.
+    pub fn trace(&mut self) -> Result<Vec<(String, SourceLine)>> {
+        let mut frames = Vec::new();
+        let mut name = String::new();
+        for line in self.ask(&cmd("trace"))? {
+            match source_line(&line) {
+                Some(line) => frames.push((std::mem::take(&mut name), line)),
+                None => name = line.trim_end_matches(':').to_string(),
+            }
+        }
+        Ok(frames)
+    }
+
+    /// Runs other Lua code and gives its value. It doesn't see the script's local variables.
+    pub fn eval(&mut self, code: &str) -> Result<String> {
+        let answer = self.ask(&cmd("eval").arg(code))?;
+        self.outcome(answer, "<retval> ")
+    }
+
+    /// Runs a command as the script would, and gives its reply.
+    pub fn command(&mut self, command: &Command) -> Result<String> {
+        let answer = self.ask(&cmd("redis").args(command.words()))?;
+        self.outcome(answer, "<reply> ")
+    }
+
+    /// Cuts values and replies that are longer than this. The server takes no less than 60 bytes, and 0 is no limit.
+    pub fn set_most_bytes(&mut self, bytes: usize) -> Result<()> {
+        self.ask(&cmd("maxlen").arg(bytes))?;
+        Ok(())
+    }
+
+    /// What the script told `redis.debug`, and the server's own remarks, since the last call.
+    pub fn take_notes(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.notes)
+    }
+
+    fn answer(&mut self) -> Result<Value> {
+        match self.client.next_value(self.timeout)? {
+            Some(value) => Ok(value),
+            None => {
+                self.client.close();
+                Err(Error::Io(ErrorKind::TimedOut.into()))
+            }
+        }
+    }
+
+    fn ask(&mut self, command: &Command) -> Result<Vec<String>> {
+        let words = command.words();
+        let mut bytes = Vec::new();
+        encode(&mut bytes, words);
+        if words.len() > MOST_WORDS || bytes.len() > MOST_BYTES || words.iter().any(|word| !is_fit(word)) {
+            return Err(Error::Refused("the debugger would end at an empty word, one over 1024 bytes or too many"));
+        }
+        self.send(command)
+    }
+
+    fn send(&mut self, command: &Command) -> Result<Vec<String>> {
+        self.client.announce(command)?;
+        Vec::<String>::from_value(self.answer()?)
+    }
+
+    /// Lets the script run, and reads where it gets to.
+    fn go(&mut self, command: &Command) -> Result<DebugState> {
+        let mut state = None;
+        let mut is_over = false;
+        for line in self.send(command)? {
+            if line == "<endsession>" {
+                is_over = true;
+            } else if let Some(stop) = stop(&line) {
+                state = Some(stop);
+            } else if state.is_none() {
+                self.note(line);
+            }
+        }
+        if is_over {
+            // The reply comes behind the session, and then the server hangs up.
+            let reply = match self.answer() {
+                Ok(reply) => DebugState::Done(reply),
+                Err(Error::Redis(message)) => DebugState::Failed(message),
+                Err(error) => return Err(error),
+            };
+            self.client.close();
+            return Ok(reply);
+        }
+        match state {
+            Some(state) => Ok(state),
+            None => Err(Error::Protocol("no answer of the debugger")),
+        }
+    }
+
+    fn lines_of(&mut self, command: &Command) -> Result<Vec<SourceLine>> {
+        Ok(self.ask(command)?.iter().filter_map(|line| source_line(line)).collect())
+    }
+
+    fn note(&mut self, line: String) {
+        self.notes.push(line);
+    }
+
+    /// The first line behind such a tag. The others are notes.
+    fn tagged(&mut self, answer: Vec<String>, tag: &str) -> Option<String> {
+        let mut found = None;
+        for line in answer {
+            match line.strip_prefix(tag) {
+                Some(text) if found.is_none() => found = Some(text.to_string()),
+                _ if line == "No such variable." => {}
+                _ => self.note(line),
+            }
+        }
+        found
+    }
+
+    fn outcome(&mut self, answer: Vec<String>, tag: &str) -> Result<String> {
+        if let Some(error) = answer.iter().find_map(|line| line.strip_prefix("<error> ")) {
+            return Err(Error::Redis(error.to_string()));
+        }
+        match self.tagged(answer, tag) {
+            Some(text) => Ok(text),
+            None => Err(Error::Protocol("no answer of the debugger")),
+        }
+    }
+}
+
+fn is_fit(word: &Vec<u8>) -> bool {
+    !word.is_empty() && word.len() <= MOST_WORD_BYTES
+}
+
+/// Reads `* Stopped at 4, stop reason = break point`.
+fn stop(line: &str) -> Option<DebugState> {
+    let (line, reason) = line.strip_prefix("* Stopped at ")?.split_once(", stop reason = ")?;
+    Some(DebugState::Stopped { line: line.parse::<usize>().ok()?, reason: reason.to_string() })
+}
+
+/// Reads `->#4   return a`: an arrow if it is current, a sign if it has a breakpoint, and the number in three places.
+fn source_line(line: &str) -> Option<SourceLine> {
+    let (is_current, rest) = match line.strip_prefix("->") {
+        Some(rest) => (true, rest),
+        None => (false, line.strip_prefix("  ")?),
+    };
+    let (has_breakpoint, rest) = match rest.strip_prefix('#') {
+        Some(rest) => (true, rest),
+        None => (false, rest.strip_prefix(' ')?),
+    };
+    let size = rest.bytes().take_while(|byte| byte.is_ascii_digit()).count();
+    let number = rest[..size].parse::<usize>().ok()?;
+    let text = rest.get(size.max(3) + 1..).unwrap_or("").to_string();
+    Some(SourceLine { number, text, is_current, has_breakpoint })
+}

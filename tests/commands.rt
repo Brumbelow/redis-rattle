@@ -13,7 +13,7 @@ const SECOND: Duration = Duration::from_secs(1);
 
 /// What the server knows but this never calls on it, and why.
 const UNCALLED: [&str; 30] = [
-    // They change how a connection answers, so the client refuses them.
+    // They change how a connection answers, so the client refuses them. `Debugger` uses SCRIPT DEBUG.
     "client|reply", "quit", "reset", "script|debug",
     // Between servers.
     "psync", "replconf", "restore-asking", "sync", "xidmprecord", "search.clusterinfo", "search.clusterrefresh",
@@ -60,6 +60,7 @@ fn main() {
         scans(&mut client);
         locks(&mut client);
         monitors(&mut client, &options);
+        debugs(&mut client, &options);
         replicas(&mut client, &options, &other);
         client.flushall(Flush::Now).unwrap();
         println!("{protocol:?}: every group passed");
@@ -929,6 +930,92 @@ fn monitors(c: &mut Client, options: &Options) {
     assert_eq!(seen.database, 0);
     assert!(seen.source.starts_with("127.0.0.1:"));
     assert_eq!(monitor.next(Some(SECOND / 20)).unwrap(), None);
+}
+
+const DEBUGGED: &str = "local a = 1
+local t = {1, 'x'}
+local function add(b)
+  a = a + b
+end
+for i = 1, 3 do add(i) end
+redis.call('set', KEYS[1], a)
+redis.debug('seen', a)
+if a > 5 then redis.breakpoint() end
+redis.sha1hex('')
+return {a, redis.call('get', KEYS[1]), ARGV[1]}";
+
+fn debugs(c: &mut Client, options: &Options) {
+    let at = |line, reason: &str| DebugState::Stopped { line, reason: reason.to_string() };
+    let done = Value::Array(vec![Value::Integer(7), Value::Bytes(b"7".to_vec()), Value::Bytes(b"arg".to_vec())]);
+    for mode in [DebugMode::Forked, DebugMode::Synchronous] {
+        c.del(&["debugged"]).unwrap();
+        let (mut script, state) = Debugger::start(options, mode, DEBUGGED, &["debugged"], &["arg"]).unwrap();
+        assert_eq!(state, at(1, "step over"));
+        assert_eq!(script.step().unwrap(), at(2, "step over"));
+        assert_eq!(script.locals().unwrap(), vec![("a".to_string(), "1".to_string())]);
+
+        let source = script.source().unwrap();
+        assert_eq!(source.iter().map(|line| line.text.as_str()).collect::<Vec<_>>().join("\n"), DEBUGGED);
+        assert_eq!(source.iter().filter(|line| line.is_current).map(|line| line.number).collect::<Vec<_>>(), vec![2]);
+        assert_eq!(script.list(4, 1).unwrap().iter().map(|line| line.number).collect::<Vec<_>>(), vec![3, 4, 5]);
+
+        assert!(script.add_breakpoint(4).unwrap() && script.add_breakpoint(8).unwrap());
+        assert!(!script.add_breakpoint(99).unwrap() && !script.add_breakpoint(0).unwrap());
+        assert!(script.remove_breakpoint(8).unwrap() && !script.remove_breakpoint(8).unwrap());
+        assert!(!script.remove_breakpoint(0).unwrap());
+        let line = SourceLine { number: 4, text: "  a = a + b".into(), is_current: false, has_breakpoint: true };
+        assert_eq!(script.breakpoints().unwrap(), vec![line.clone()]);
+
+        assert_eq!(script.resume().unwrap(), at(4, "break point"));
+        let frames = script.trace().unwrap();
+        assert_eq!(frames[0].1, SourceLine { is_current: true, ..line });
+        assert_eq!((frames.len(), frames[1].0.as_str(), frames[1].1.number), (2, "From top level", 6));
+        assert_eq!(script.print("b").unwrap(), some("1"));
+        assert_eq!(script.print("KEYS").unwrap(), some("{\"debugged\"}"));
+        assert_eq!(script.print("none").unwrap(), None);
+        script.remove_breakpoints().unwrap();
+        assert_eq!(script.breakpoints().unwrap(), vec![]);
+
+        assert_eq!(script.eval("return 6 * 7").unwrap(), "42");
+        assert!(matches!(script.eval("error('no')"), Err(Error::Redis(message)) if message.contains("no")));
+        assert_eq!(script.command(&cmd("GET").arg("debugged")).unwrap(), "NULL");
+        script.set_most_bytes(0).unwrap();
+        assert_eq!(script.command(&cmd("ECHO").arg("x".repeat(1024))).unwrap().len(), 1026);
+        script.set_most_bytes(60).unwrap();
+        assert!(script.command(&cmd("ECHO").arg("x".repeat(1024))).unwrap().len() < 100);
+        assert_eq!(script.command(&cmd("DEL").args(&vec!["x".repeat(1000); 1020])).unwrap(), "0");
+        for words in [vec!["x".repeat(1025)], vec!["".to_string()], vec!["x".to_string(); 1023], vec!["x".repeat(1024); 1022]] {
+            assert!(matches!(script.command(&cmd("DEL").args(&words)), Err(Error::Refused(_))));
+        }
+        assert!(script.command(&cmd("NONE")).is_err());
+
+        script.take_notes();
+        assert_eq!(script.resume().unwrap(), at(10, "redis.breakpoint() called"));
+        assert_eq!(script.take_notes(), vec!["<debug> line 8: \"seen\", 7".to_string()]);
+        assert_eq!(script.resume().unwrap(), DebugState::Done(done.clone()));
+        assert!(matches!(script.step(), Err(Error::Closed)));
+        // Only a synchronous script has really changed something.
+        let is_kept = mode == DebugMode::Synchronous;
+        assert_eq!(c.get::<u32, _>("debugged").unwrap(), if is_kept { Some(7) } else { None });
+
+        let failed = |code| match Debugger::start::<&str, &str>(options, mode, code, &[], &[]).unwrap() {
+            (_, DebugState::Failed(message)) => message,
+            (mut script, _) => match script.resume().unwrap() {
+                DebugState::Failed(message) => message,
+                state => panic!("{state:?}"),
+            },
+        };
+        assert!(failed("retur 1").contains("compiling"));
+        assert!(failed("error('boom')").contains("boom"));
+
+        let (script, _) = Debugger::start(options, mode, DEBUGGED, &["aborted"], &["arg"]).unwrap();
+        script.abort().unwrap();
+        assert_eq!(c.exists(&["aborted"]).unwrap(), 0);
+        drop(Debugger::start(options, mode, DEBUGGED, &["dropped"], &["arg"]).unwrap());
+        c.debug(&["SLEEP", "0.05"]).unwrap();
+        assert_eq!(c.exists(&["dropped"]).unwrap() == 1, is_kept);
+        c.del(&["dropped"]).unwrap();
+    }
 }
 
 fn replicas(c: &mut Client, options: &Options, other: &Options) {
