@@ -1,13 +1,13 @@
 //! The same client for async code. Its types have the names and the methods of those outside, and each method that
-//! talks to the server is `async`. The commands are methods of `Client`, `Cluster` and
-//! `Cached` themselves. A `Pipeline` is the same one, with `query_async` and the like. Lua scripts are only debugged by
-//! the blocking `Debugger`.
+//! talks to the server is `async`. The commands are methods of `Client`, `Cluster` and `Cached` themselves, and of
+//! `Shared`, which many callers can use at once. A `Pipeline` is the same one, with `query_async` and the like. Lua
+//! scripts are only debugged by the blocking `Debugger`.
 //!
 //! Any executor can run its futures. `block_on` is one, for a single thread, and `join_all` runs several at once there.
 //! One thread of the library's own waits for every socket, and each new connection takes a thread until it is made.
 //!
 //! A future can be dropped at any time, as `timeout` does. A command may then have run or not. If its reply is still to
-//! come, the connection is closed, so nobody else gets that.
+//! come, the connection is closed, so nobody else gets that. A `Shared` one stays open, and throws the reply away.
 
 #![dialect(Rust)]
 
@@ -15,9 +15,11 @@ mod epoll;
 mod permits;
 mod reactor;
 mod run;
+mod shared;
 mod socket;
 
 pub use run::{block_on, join_all, sleep, timeout};
+pub use shared::Shared;
 
 use crate::cache::{Memory, cache};
 use crate::choices::{Expiry, ScanOptions, SetOptions, When};
@@ -25,7 +27,7 @@ use crate::client::{client, is_timeout, is_unknown};
 use crate::cluster::cluster;
 use crate::command::{Argument, Command, Effect, Wait, cmd};
 use crate::commands::login;
-use crate::connection::accept;
+use crate::connection::{accept, as_transaction, results};
 use crate::encode::encode;
 use crate::error::{Error, Result};
 use crate::from_value::FromValue;
@@ -68,6 +70,12 @@ pub struct Query<'a, T> {
 impl<'a, T> Query<'a, T> {
     pub(crate) fn new<C: Connection>(connection: &'a mut C, command: Command) -> Query<'a, T> {
         Query { future: Box::pin(ask(connection, command)), kind: PhantomData }
+    }
+}
+
+impl<T> Query<'static, T> {
+    pub(crate) fn shared(connection: Shared, command: Command) -> Query<'static, T> {
+        Query { future: Box::pin(connection.ask(command)), kind: PhantomData }
     }
 }
 

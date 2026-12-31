@@ -41,6 +41,26 @@ impl Ledger {
         Some(first)
     }
 
+    /// Like `send` for a connection that is shared: it doesn't mind that earlier commands still wait for their replies.
+    #[total]
+    pub fn send_behind(&mut self, count: u64) -> Option<u64>
+        ensures refused {
+            result ≡ None → self.new ≡ self.old
+        }
+        ensures numbered {
+            (first : ℕ) → result ≡ Some first
+            → (self.old.is_open ≡ true) × (first ≡ self.old.sent) × (self.new.sent ≡ self.old.sent + count)
+              × (self.new.answered ≡ self.old.answered) × (self.new.is_open ≡ true)
+        }
+    {
+        if !self.is_open || count > u64::MAX - self.sent {
+            return None;
+        }
+        let first = self.sent;
+        self.sent += count;
+        Some(first)
+    }
+
     /// The number of the command that the next reply answers, if one is waiting.
     #[total]
     pub fn receive(&mut self) -> Option<u64>

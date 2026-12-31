@@ -1,0 +1,390 @@
+//! One connection that many callers use at once.
+//!
+//! Callers put their commands in a queue. A job on the library's thread sends them all together, and hands each reply
+//! to the caller whose command it answers. So a caller that gives up leaves its reply to the job, and nobody else gets
+//! it.
+
+#![dialect(Rust)]
+
+use crate::asynchronous::epoll::{READABLE, WRITABLE};
+use crate::asynchronous::reactor::{Ready, spawn};
+use crate::asynchronous::run::{Giver, handoff};
+use crate::asynchronous::{Client, Connection, Sentinel, Server, Stream};
+use crate::command::{Command, Effect, Wait};
+use crate::connection::{accept, as_transaction, results};
+use crate::encode::encode;
+use crate::error::{Error, Result};
+use crate::options::Options;
+use crate::pool::locked;
+use crate::tls::{RECORD_SIZE, drained};
+use crate::value::Value;
+use std::collections::VecDeque;
+use std::future::Future;
+use std::io::{self, ErrorKind};
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, Waker};
+use std::time::{Duration, Instant};
+
+/// One connection for any number of tasks and threads at once. A clone is the same connection.
+///
+/// Its commands don't borrow it, so several can be under way together. One that is dropped takes nothing from the
+/// others. Commands that change the connection, such as `watch` and `select`, are refused, and so are those that hold
+/// it up, such as `blpop`.
+///
+/// If the connection fails, so do the commands that wait for a reply. The next command makes a new one.
+#[derive(Clone)]
+pub struct Shared {
+    handle: Arc<Handle>,
+}
+
+/// Ends the connection with the last clone.
+struct Handle {
+    line: Arc<Line>,
+}
+
+impl Drop for Handle {
+    fn drop(&mut self) {
+        self.line.change(|state| state.is_over = true);
+    }
+}
+
+/// What the callers and the job share.
+struct Line {
+    state: Mutex<State>,
+}
+
+struct State {
+    asked: Vec<Asked>,
+    is_over: bool,
+    /// The job's, while it waits.
+    waker: Option<Waker>,
+}
+
+type Answer = Giver<Result<Vec<Value>>>;
+
+/// Commands that go together.
+struct Asked {
+    bytes: Vec<u8>,
+    count: usize,
+    answer: Answer,
+}
+
+impl Shared {
+    /// Connects to a URL such as `redis://localhost`.
+    pub async fn open(url: &str) -> Result<Shared> {
+        Shared::connect(&Options::parse(url)?).await
+    }
+
+    pub async fn connect(options: &Options) -> Result<Shared> {
+        Shared::start(Server::new(options.clone(), None)).await
+    }
+
+    /// Connects to whichever server is the master by that name. The options' own address isn't used.
+    pub async fn of_master(sentinel: Sentinel, name: &str, options: Options) -> Result<Shared> {
+        Shared::start(Server::new(options, Some((sentinel, name.to_string())))).await
+    }
+
+    async fn start(server: Server) -> Result<Shared> {
+        let client = server.connect().await?;
+        let state = State { asked: Vec::new(), is_over: false, waker: None };
+        let line = Arc::new(Line { state: Mutex::new(state) });
+        spawn(serve(server, Arc::clone(&line), client))?;
+        Ok(Shared { handle: Arc::new(Handle { line }) })
+    }
+
+    pub(crate) async fn ask(self, command: Command) -> Result<Value> {
+        let commands = [command];
+        check(&commands)?;
+        match self.exchange(&commands).await?.pop() {
+            Some(reply) => accept(reply),
+            None => Err(Error::Closed),
+        }
+    }
+
+    async fn exchange(&self, commands: &[Command]) -> Result<Vec<Value>> {
+        if commands.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut bytes = Vec::new();
+        for command in commands {
+            encode(&mut bytes, &command.arguments);
+        }
+        let (answer, reply) = handoff();
+        self.handle.line.change(|state| state.asked.push(Asked { bytes, count: commands.len(), answer }));
+        reply.await
+    }
+}
+
+impl Connection for Shared {
+    async fn pipeline(&mut self, commands: &[Command]) -> Result<Vec<Value>> {
+        check(commands)?;
+        self.exchange(commands).await
+    }
+
+    async fn transaction(&mut self, commands: &[Command]) -> Result<Option<Vec<Value>>> {
+        results(self.exchange(&as_transaction(commands)?).await?)
+    }
+}
+
+/// Refuses what the others would notice.
+fn check(commands: &[Command]) -> Result<()> {
+    for command in commands {
+        if command.effect() != Effect::Nothing {
+            return Err(Error::Refused("the command changes the connection, which others share"));
+        }
+        if command.wait() != Wait::None {
+            return Err(Error::Refused("the command holds up the connection, which others share"));
+        }
+    }
+    Ok(())
+}
+
+impl Line {
+    fn change<F: FnOnce(&mut State)>(&self, change: F) {
+        let waker = {
+            let mut state = locked(&self.state);
+            change(&mut state);
+            state.waker.take()
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+
+    /// What was asked since the last time, or None if nobody is there any more.
+    fn take(&self) -> Option<Vec<Asked>> {
+        let mut state = locked(&self.state);
+        if state.is_over { None } else { Some(std::mem::take(&mut state.asked)) }
+    }
+
+    /// Whether `take` has something to say. If not, the job is woken when it has.
+    fn has_news(&self, context: &Context<'_>) -> bool {
+        let _before = {
+            let mut state = locked(&self.state);
+            if state.is_over || !state.asked.is_empty() {
+                return true;
+            }
+            state.waker.replace(context.waker().clone())
+        };
+        false
+    }
+}
+
+/// Waits until a line has news.
+struct News<'a> {
+    line: &'a Line,
+}
+
+impl Future for News<'_> {
+    type Output = ();
+
+    fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<()> {
+        if self.line.has_news(context) { Poll::Ready(()) } else { Poll::Pending }
+    }
+}
+
+/// Waits until the socket is ready, or the line has news if that is of interest. It says whether it is the socket.
+struct Either<'a> {
+    line: Option<&'a Line>,
+    ready: Ready<'a>,
+}
+
+impl Future for Either<'_> {
+    type Output = io::Result<bool>;
+
+    fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<bool>> {
+        if self.line.is_some_and(|line| line.has_news(context)) {
+            return Poll::Ready(Ok(false));
+        }
+        Pin::new(&mut self.ready).poll(context).map(|outcome| outcome.map(|_| true))
+    }
+}
+
+/// The job: it goes on with one connection after another until nobody is there any more.
+async fn serve(server: Server, line: Arc<Line>, first: Client) {
+    let mut next = Some(first);
+    loop {
+        let client = match next.take() {
+            Some(client) => client,
+            None => {
+                News { line: &line }.await;
+                if locked(&line.state).is_over {
+                    return;
+                }
+                match server.connect().await {
+                    Ok(client) => client,
+                    Err(error) => {
+                        let asked = line.take().unwrap_or_default();
+                        fail(asked.into_iter().map(|asked| asked.answer).collect(), &error);
+                        continue;
+                    }
+                }
+            }
+        };
+        let mut link = Link {
+            client,
+            due: VecDeque::new(),
+            unsent: Vec::new(),
+            sent: 0,
+            last_step: Instant::now(),
+            wakers: Vec::new(),
+        };
+        match link.run(&line).await {
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(error) => {
+                link.client.close();
+                fail(link.due.into_iter().map(|due| due.answer).collect(), &error);
+            }
+        }
+    }
+}
+
+fn fail(answers: Vec<Answer>, error: &Error) {
+    for answer in answers {
+        if let Some(waker) = answer.give(Err(error.again())) {
+            waker.wake();
+        }
+    }
+}
+
+/// Commands that wait for their replies.
+struct Due {
+    /// The first one's number in the ledger.
+    first: u64,
+    count: usize,
+    replies: Vec<Value>,
+    answer: Answer,
+}
+
+/// A connection in use.
+struct Link {
+    client: Client,
+    due: VecDeque<Due>,
+    /// Bytes for the socket, of which `sent` have gone out.
+    unsent: Vec<u8>,
+    sent: usize,
+    /// When bytes last went either way, or the first command came after a pause.
+    last_step: Instant,
+    /// Of the callers that have their replies.
+    wakers: Vec<Waker>,
+}
+
+impl Link {
+    /// Goes on until the connection fails. False means that nobody is there any more, and true that the server is no
+    /// longer the master, and nothing waits for it.
+    async fn run(&mut self, line: &Line) -> Result<bool> {
+        loop {
+            if self.client.is_plain {
+                match line.take() {
+                    Some(asked) => self.add(asked)?,
+                    None => return Ok(false),
+                }
+            } else if self.due.is_empty() {
+                return Ok(true);
+            }
+            self.write()?;
+            if self.wait(line).await? {
+                let outcome = self.read();
+                for waker in self.wakers.drain(..) {
+                    waker.wake();
+                }
+                outcome?;
+            }
+        }
+    }
+
+    fn add(&mut self, asked: Vec<Asked>) -> Result<()> {
+        if self.due.is_empty() {
+            self.last_step = Instant::now();
+        }
+        let mut bytes = Vec::new();
+        for asked in asked {
+            match self.client.ledger.send_behind(asked.count as u64) {
+                Some(first) => {
+                    bytes.extend_from_slice(&asked.bytes);
+                    self.due.push_back(Due { first, count: asked.count, replies: Vec::new(), answer: asked.answer });
+                }
+                None => fail(vec![asked.answer], &Error::Closed),
+            }
+        }
+        self.client.stream.seal(bytes, &mut self.unsent)?;
+        Ok(())
+    }
+
+    fn write(&mut self) -> Result<()> {
+        while self.sent < self.unsent.len() {
+            match self.client.stream.socket.send_now(&self.unsent[self.sent..])? {
+                0 => return Ok(()),
+                count => self.sent += count,
+            }
+            self.last_step = Instant::now();
+        }
+        self.unsent.clear();
+        self.sent = 0;
+        Ok(())
+    }
+
+    /// Whether the socket is ready, and not just the line.
+    async fn wait(&mut self, line: &Line) -> io::Result<bool> {
+        let what = if self.unsent.is_empty() { READABLE } else { READABLE | WRITABLE };
+        let time = match self.client.timeout {
+            Some(timeout) if !self.due.is_empty() => Some(timeout.saturating_sub(self.last_step.elapsed())),
+            _ => None,
+        };
+        let line = if self.client.is_plain { Some(line) } else { None };
+        Either { line, ready: self.client.stream.socket.ready(what, time) }.await
+    }
+
+    /// Reads what is there, and answers those whose replies are complete.
+    fn read(&mut self) -> Result<()> {
+        while let Some(count) = self.client.stream.receive_now(&mut self.client.input)? {
+            if count == 0 {
+                return Err(Error::Io(ErrorKind::UnexpectedEof.into()));
+            }
+            self.last_step = Instant::now();
+            while let Some(value) = self.client.whole_value()? {
+                self.deliver(value)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn deliver(&mut self, value: Value) -> Result<()> {
+        if let Value::Push(_) = value {
+            // It answers no command.
+            return Ok(());
+        }
+        let number = self.client.ledger.receive();
+        let due = match self.due.front_mut() {
+            Some(due) if number == Some(due.first + due.replies.len() as u64) => due,
+            _ => return Err(Error::Protocol("a reply to no command")),
+        };
+        self.client.note(&value);
+        due.replies.push(value);
+        if due.replies.len() == due.count {
+            if let Some(due) = self.due.pop_front() {
+                self.wakers.extend(due.answer.give(Ok(due.replies)));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Stream {
+    /// Adds the bytes to `out` as the socket has to send them.
+    fn seal(&mut self, bytes: Vec<u8>, out: &mut Vec<u8>) -> io::Result<()> {
+        match &mut self.session {
+            Some(session) => {
+                for part in bytes.chunks(RECORD_SIZE) {
+                    session.write(part)?;
+                    out.extend(drained(session));
+                }
+            }
+            None if out.is_empty() => *out = bytes,
+            None => out.extend(bytes),
+        }
+        Ok(())
+    }
+}

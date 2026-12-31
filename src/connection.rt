@@ -2,7 +2,7 @@
 
 #![dialect(Rust)]
 
-use crate::command::Command;
+use crate::command::{Command, Effect, cmd};
 use crate::error::{Error, Result};
 use crate::from_value::FromValue;
 use crate::value::Value;
@@ -32,5 +32,35 @@ pub(crate) fn accept(reply: Value) -> Result<Value> {
         Value::Error(message) => Err(Error::Redis(message)),
         Value::Attributed(facts, value) => Ok(Value::Attributed(facts, Box::new(accept(*value)?))),
         reply => Ok(reply),
+    }
+}
+
+/// The commands between a MULTI and an EXEC.
+pub(crate) fn as_transaction(commands: &[Command]) -> Result<Vec<Command>> {
+    let mut all = vec![cmd("MULTI")];
+    for command in commands {
+        if command.effect() != Effect::Nothing {
+            return Err(Error::Refused("the command can't be part of a transaction"));
+        }
+        all.push(command.clone());
+    }
+    all.push(cmd("EXEC"));
+    Ok(all)
+}
+
+/// What the commands of a transaction gave, from all replies to it. None means that nothing ran.
+pub(crate) fn results(mut replies: Vec<Value>) -> Result<Option<Vec<Value>>> {
+    let outcome = replies.pop();
+    for reply in replies {
+        accept(reply)?;
+    }
+    match outcome {
+        Some(Value::Null) => Ok(None),
+        Some(Value::Array(results)) => Ok(Some(results)),
+        Some(other) => {
+            accept(other)?;
+            Err(Error::Type("a transaction's results"))
+        }
+        None => Err(Error::Closed),
     }
 }

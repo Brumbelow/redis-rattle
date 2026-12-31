@@ -1,4 +1,4 @@
-//! Wakes futures when a socket is ready or a time is over.
+//! Wakes futures when a socket is ready or a time is over, and runs those that belong to no caller.
 
 #![dialect(Rust)]
 
@@ -9,7 +9,7 @@ use std::future::Future;
 use std::io::{self, ErrorKind};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::task::{Context, Poll, Waker};
+use std::task::{Context, Poll, Wake, Waker};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -24,7 +24,10 @@ struct Waiting {
     last: u64,
     sockets: BTreeMap<u64, Waker>,
     times: BTreeMap<(Instant, u64), Waker>,
-    /// When the thread will look again by itself, or None if it waits for ever.
+    /// The jobs that were woken.
+    jobs: BTreeMap<u64, Arc<Job>>,
+    /// The thread waits, and won't look again by itself before `next_look`. If that is None, it waits for ever.
+    is_asleep: bool,
     next_look: Option<Instant>,
 }
 
@@ -40,7 +43,14 @@ pub(crate) fn reactor() -> io::Result<&'static Reactor> {
 
 impl Reactor {
     fn start() -> io::Result<Arc<Reactor>> {
-        let waiting = Waiting { last: 0, sockets: BTreeMap::new(), times: BTreeMap::new(), next_look: None };
+        let waiting = Waiting {
+            last: 0,
+            sockets: BTreeMap::new(),
+            times: BTreeMap::new(),
+            jobs: BTreeMap::new(),
+            is_asleep: false,
+            next_look: None,
+        };
         let reactor = Arc::new(Reactor { epoll: Epoll::new()?, waiting: Mutex::new(waiting) });
         let its_own = Arc::clone(&reactor);
         thread::Builder::new().name("redis".to_string()).spawn(move || {
@@ -52,10 +62,19 @@ impl Reactor {
     }
 
     fn turn(&self) {
+        let jobs = std::mem::take(&mut locked(&self.waiting).jobs);
+        for job in jobs.into_values() {
+            job.go_on();
+        }
         let time = {
             let mut waiting = locked(&self.waiting);
             waiting.next_look = waiting.times.keys().next().map(|(until, _)| *until);
-            waiting.next_look.map(|until| until.saturating_duration_since(Instant::now()))
+            waiting.is_asleep = waiting.jobs.is_empty();
+            if waiting.is_asleep {
+                waiting.next_look.map(|until| until.saturating_duration_since(Instant::now()))
+            } else {
+                Some(Duration::ZERO)
+            }
         };
         let ready = self.epoll.wait(time);
         for waker in self.take_ready(ready) {
@@ -65,6 +84,7 @@ impl Reactor {
 
     fn take_ready(&self, ready: Vec<u64>) -> Vec<Waker> {
         let mut waiting = locked(&self.waiting);
+        waiting.is_asleep = false;
         let mut wakers: Vec<Waker> = ready.iter().filter_map(|number| waiting.sockets.remove(number)).collect();
         let now = Instant::now();
         while let Some(first) = waiting.times.first_entry() {
@@ -86,7 +106,7 @@ impl Reactor {
         let (_before, is_sooner) = {
             let mut waiting = locked(&self.waiting);
             let before = waiting.times.insert((until, number), waker.clone());
-            (before, waiting.next_look.is_none_or(|next| until < next))
+            (before, waiting.is_asleep && waiting.next_look.is_none_or(|next| until < next))
         };
         if is_sooner {
             self.epoll.ring();
@@ -95,6 +115,49 @@ impl Reactor {
 
     fn forget_time(&self, until: Instant, number: u64) {
         let _waker = locked(&self.waiting).times.remove(&(until, number));
+    }
+}
+
+/// A future that runs on the reactor's thread.
+struct Job {
+    number: u64,
+    /// None once it is done.
+    future: Mutex<Option<Pin<Box<dyn Future<Output = ()> + Send>>>>,
+}
+
+/// Runs a future to its end. It must not hold up the thread.
+pub(crate) fn spawn<F: Future<Output = ()> + Send + 'static>(future: F) -> io::Result<()> {
+    let number = reactor()?.number();
+    Arc::new(Job { number, future: Mutex::new(Some(Box::pin(future))) }).wake();
+    Ok(())
+}
+
+impl Wake for Job {
+    fn wake(self: Arc<Self>) {
+        if let Ok(reactor) = reactor() {
+            let is_asleep = {
+                let mut waiting = locked(&reactor.waiting);
+                waiting.jobs.insert(self.number, Arc::clone(&self));
+                std::mem::take(&mut waiting.is_asleep)
+            };
+            if is_asleep {
+                reactor.epoll.ring();
+            }
+        }
+    }
+}
+
+impl Job {
+    fn go_on(self: Arc<Self>) {
+        let waker = Waker::from(Arc::clone(&self));
+        let _done = {
+            let mut future = locked(&self.future);
+            let is_done = match &mut *future {
+                Some(running) => running.as_mut().poll(&mut Context::from_waker(&waker)).is_ready(),
+                None => false,
+            };
+            if is_done { future.take() } else { None }
+        };
     }
 }
 

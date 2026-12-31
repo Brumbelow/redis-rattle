@@ -2,7 +2,7 @@
 
 #![dialect(Rust)]
 
-use crate::asynchronous::{Cached, Client, Cluster, Query};
+use crate::asynchronous::{Cached, Client, Cluster, Query, Shared};
 use crate::choices::*;
 use crate::command::{Argument, Command, cmd};
 use crate::connection::Connection;
@@ -30,6 +30,25 @@ macro_rules! async_commands {
                 $($argument: $type),*
             ) -> Query<'_, $reply> {
                 Query::new(self, $command)
+            })*
+        }
+    };
+}
+
+/// The same for a connection that is shared, whose commands don't borrow it.
+macro_rules! shared_commands {
+    ($(
+        $(#[$note:meta])*
+        fn $name:ident $([$($out:ident)*])? <$($kind:ident),*>($($argument:ident: $type:ty),*) -> $reply:ty =
+            $command:expr;
+    )*) => {
+        impl Shared {
+            $($(#[$note])*
+            pub fn $name<$($($out: FromValue,)*)? $($kind: Argument),*>(
+                &self,
+                $($argument: $type),*
+            ) -> Query<'static, $reply> {
+                Query::shared(self.clone(), $command)
             })*
         }
     };
@@ -68,6 +87,9 @@ macro_rules! commands {
             Cached;
             $($(#[$note])* fn $name $([$($out)*])? <$($kind),*>($($argument: $type),*) -> $reply = $command;)*
         }
+        shared_commands! {
+            $($(#[$note])* fn $name $([$($out)*])? <$($kind),*>($($argument: $type),*) -> $reply = $command;)*
+        }
 
         impl Pipeline {
             $($(#[$note])*
@@ -78,7 +100,7 @@ macro_rules! commands {
     };
 }
 
-pub(crate) use {async_commands, commands};
+pub(crate) use {async_commands, commands, shared_commands};
 
 commands! {
     /// The commands of everything that is connected to Redis.

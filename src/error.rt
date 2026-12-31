@@ -39,6 +39,26 @@ impl Error {
             _ => None,
         }
     }
+
+    /// The same error for one more caller.
+    pub(crate) fn again(&self) -> Error {
+        match self {
+            Error::Redis(message) => Error::Redis(message.clone()),
+            Error::Io(error) => Error::Io(match error.raw_os_error() {
+                Some(code) => io::Error::from_raw_os_error(code),
+                None => error.kind().into(),
+            }),
+            Error::Tls(why) => Error::Tls(why.clone()),
+            Error::Protocol(what) => Error::Protocol(what),
+            Error::Closed => Error::Closed,
+            Error::Type(wanted) => Error::Type(wanted),
+            Error::Refused(why) => Error::Refused(why),
+            Error::Address(what) => Error::Address(what),
+            Error::Cluster(what) => Error::Cluster(what),
+            Error::Sentinel(what) => Error::Sentinel(what),
+            Error::Busy => Error::Busy,
+        }
+    }
 }
 
 impl From<io::Error> for Error {

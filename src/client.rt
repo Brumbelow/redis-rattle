@@ -4,7 +4,7 @@
 
 use crate::command::{Command, Effect, Wait, cmd};
 use crate::commands::login;
-use crate::connection::{Connection, accept};
+use crate::connection::{Connection, accept, as_transaction, results};
 use crate::encode::encode;
 use crate::error::{Error, Result};
 use crate::ledger::Ledger;
@@ -207,16 +207,20 @@ macro_rules! client {
                     if self.ledger.receive() != Some(first + replies.len() as u64) {
                         return Err(Error::Protocol("a reply to no command"));
                     }
-                    if let Value::Error(message) = &value {
-                        // It was a master once, so nobody else should get this connection.
-                        self.is_plain &= !message.starts_with("READONLY");
-                    }
+                    self.note(&value);
                     replies.push(value);
                 }
                 if is_longer {
                     self.stream.set_read_timeout(self.timeout)?;
                 }
                 Ok(replies)
+            }
+
+            /// A server that answers so was a master once, so nobody else should get this connection.
+            fn note(&mut self, reply: &Value) {
+                if let Value::Error(message) = reply {
+                    self.is_plain &= !message.starts_with("READONLY");
+                }
             }
 
             /// How long to wait for a reply: as long as the server may take on purpose, and the usual time on top.
@@ -377,30 +381,10 @@ macro_rules! client {
             }
 
             $($async)? fn transaction(&mut self, commands: &[Command]) -> Result<Option<Vec<Value>>> {
-                let mut all = vec![cmd("MULTI")];
-                for command in commands {
-                    if command.effect() != Effect::Nothing {
-                        return Err(Error::Refused("the command can't be part of a transaction"));
-                    }
-                    all.push(command.clone());
-                }
-                all.push(cmd("EXEC"));
-                let mut replies = $wait!(self.exchange(&all))?;
+                let replies = $wait!(self.exchange(&as_transaction(commands)?))?;
                 // EXEC ends every WATCH, whatever it answers.
                 self.is_watching = false;
-                let outcome = replies.pop();
-                for reply in replies {
-                    accept(reply)?;
-                }
-                match outcome {
-                    Some(Value::Null) => Ok(None),
-                    Some(Value::Array(results)) => Ok(Some(results)),
-                    Some(other) => {
-                        accept(other)?;
-                        Err(Error::Type("a transaction's results"))
-                    }
-                    None => Err(Error::Closed),
-                }
+                results(replies)
             }
         }
     };

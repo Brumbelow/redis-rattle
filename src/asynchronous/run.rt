@@ -187,11 +187,30 @@ struct Handoff<T> {
     waker: Option<Waker>,
 }
 
-struct Elsewhere<T> {
+/// Gives one result to a future that waits for it.
+pub(crate) struct Giver<T> {
     handoff: Arc<Mutex<Handoff<T>>>,
 }
 
-impl<T> Future for Elsewhere<T> {
+pub(crate) struct Taker<T> {
+    handoff: Arc<Mutex<Handoff<T>>>,
+}
+
+pub(crate) fn handoff<T>() -> (Giver<T>, Taker<T>) {
+    let handoff = Arc::new(Mutex::new(Handoff { result: None, waker: None }));
+    (Giver { handoff: Arc::clone(&handoff) }, Taker { handoff })
+}
+
+impl<T> Giver<T> {
+    /// The caller has to wake whoever waits for it.
+    pub(crate) fn give(self, result: T) -> Option<Waker> {
+        let mut handoff = locked(&self.handoff);
+        handoff.result = Some(result);
+        handoff.waker.take()
+    }
+}
+
+impl<T> Future for Taker<T> {
     type Output = T;
 
     fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<T> {
@@ -208,18 +227,11 @@ impl<T> Future for Elsewhere<T> {
 
 /// Does what would hold up this thread on a new one. If this is dropped, it still runs to its end.
 pub(crate) async fn elsewhere<T: Send + 'static, F: FnOnce() -> T + Send + 'static>(does: F) -> io::Result<T> {
-    let handoff = Arc::new(Mutex::new(Handoff { result: None, waker: None }));
-    let theirs = Arc::clone(&handoff);
+    let (giver, taker) = handoff();
     thread::Builder::new().spawn(move || {
-        let result = does();
-        let waker = {
-            let mut handoff = locked(&theirs);
-            handoff.result = Some(result);
-            handoff.waker.take()
-        };
-        if let Some(waker) = waker {
+        if let Some(waker) = giver.give(does()) {
             waker.wake();
         }
     })?;
-    Ok(Elsewhere { handoff }.await)
+    Ok(taker.await)
 }

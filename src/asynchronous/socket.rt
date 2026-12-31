@@ -3,7 +3,7 @@
 #![dialect(Rust)]
 
 use crate::asynchronous::epoll::{READABLE, WRITABLE};
-use crate::asynchronous::reactor::Source;
+use crate::asynchronous::reactor::{Ready, Source};
 use crate::asynchronous::run::elsewhere;
 use crate::error::Result;
 use crate::options::Options;
@@ -62,6 +62,22 @@ impl Socket {
             }
         }
         Ok(())
+    }
+
+    /// Sends what goes out at once, and says how much that was.
+    pub(crate) fn send_now(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        loop {
+            match self.plain.write(bytes) {
+                Ok(0) if !bytes.is_empty() => return Err(ErrorKind::WriteZero.into()),
+                Err(error) if error.kind() == ErrorKind::Interrupted => {}
+                Err(error) if error.kind() == ErrorKind::WouldBlock => return Ok(0),
+                outcome => return outcome,
+            }
+        }
+    }
+
+    pub(crate) fn ready(&mut self, what: u32, time: Option<Duration>) -> Ready<'_> {
+        self.source.ready(what, time)
     }
 
     /// Sends a last thing if that is possible at once, and hangs up.

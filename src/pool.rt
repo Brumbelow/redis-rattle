@@ -54,10 +54,28 @@ impl Permits {
 
 macro_rules! pool {
     ($wait:ident $($async:ident)?) => {
-        pub struct Pool {
+        /// The server that connections go to.
+        pub(crate) struct Server {
             options: Options,
             /// Finds the master, if the options' address isn't the server's.
             sentinel: Option<(Sentinel, String)>,
+        }
+
+        impl Server {
+            pub(crate) fn new(options: Options, sentinel: Option<(Sentinel, String)>) -> Server {
+                Server { options, sentinel }
+            }
+
+            pub(crate) $($async)? fn connect(&self) -> Result<Client> {
+                match &self.sentinel {
+                    Some((sentinel, name)) => $wait!(sentinel.master(name, &self.options)),
+                    None => $wait!(Client::connect(&self.options)),
+                }
+            }
+        }
+
+        pub struct Pool {
+            server: Server,
             /// One for each connection that may be in use.
             permits: Permits,
             idle: Mutex<Vec<Client>>,
@@ -75,7 +93,8 @@ macro_rules! pool {
             }
 
             fn with(options: Options, sentinel: Option<(Sentinel, String)>, most: usize) -> Pool {
-                Pool { options, sentinel, permits: Permits::new(most), idle: Mutex::new(Vec::new()) }
+                let server = Server::new(options, sentinel);
+                Pool { server, permits: Permits::new(most), idle: Mutex::new(Vec::new()) }
             }
 
             /// Lends a connection, and waits up to `patience` for one to come back if all are in use.
@@ -86,11 +105,7 @@ macro_rules! pool {
                 // From here on, dropping it gives the permit back.
                 let mut lent = Pooled { pool: self, client: self.take_idle() };
                 if lent.client.is_none() {
-                    let client = match &self.sentinel {
-                        Some((sentinel, name)) => $wait!(sentinel.master(name, &self.options))?,
-                        None => $wait!(Client::connect(&self.options))?,
-                    };
-                    lent.client = Some(client);
+                    lent.client = Some($wait!(self.server.connect())?);
                 }
                 Ok(lent)
             }
