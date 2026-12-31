@@ -1,0 +1,99 @@
+//! Every command that a server runs.
+
+#![dialect(Rust)]
+
+use crate::client::Client;
+use crate::command::cmd;
+use crate::error::{Error, Result};
+use crate::options::Options;
+use crate::value::Value;
+use std::time::Duration;
+
+/// A connection that is told of each command. It slows the server down.
+pub struct Monitor {
+    client: Client,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Monitored {
+    /// Since 1970.
+    pub time: Duration,
+    pub database: u32,
+    /// The caller's address, or `lua` for a script.
+    pub source: String,
+    pub words: Vec<Vec<u8>>,
+}
+
+impl Monitor {
+    pub fn connect(options: &Options) -> Result<Monitor> {
+        let mut client = Client::connect(options)?;
+        client.announce(&cmd("MONITOR"))?;
+        match client.next_value(options.timeout)? {
+            Some(Value::Status(text)) if text == "OK" => Ok(Monitor { client }),
+            _ => Err(Error::Protocol("no answer to MONITOR")),
+        }
+    }
+
+    /// The next command, or None if the time runs out first. Without a time it waits for ever.
+    pub fn next(&mut self, time: Option<Duration>) -> Result<Option<Monitored>> {
+        match self.client.next_value(time)? {
+            Some(Value::Status(line)) => match read(&line) {
+                Some(monitored) => Ok(Some(monitored)),
+                None => Err(Error::Protocol("a bad MONITOR line")),
+            },
+            Some(_) => Err(Error::Protocol("a bad MONITOR line")),
+            None => Ok(None),
+        }
+    }
+}
+
+/// Reads a line such as `1700000000.123456 [0 127.0.0.1:50000] "get" "a"`.
+fn read(line: &str) -> Option<Monitored> {
+    let (time, rest) = line.split_once(" [")?;
+    let (place, words) = rest.split_once("] ")?;
+    let (database, source) = place.split_once(' ')?;
+    let (seconds, micros) = time.split_once('.')?;
+    Some(Monitored {
+        time: Duration::new(seconds.parse::<u64>().ok()?, micros.parse::<u32>().ok()?.checked_mul(1000)?),
+        database: database.parse::<u32>().ok()?,
+        source: source.to_string(),
+        words: unquote(words.as_bytes())?,
+    })
+}
+
+fn unquote(text: &[u8]) -> Option<Vec<Vec<u8>>> {
+    let mut words = Vec::new();
+    let mut i = 0;
+    while i < text.len() {
+        if text[i] != b'"' {
+            return None;
+        }
+        i += 1;
+        let mut word = Vec::new();
+        while *text.get(i)? != b'"' {
+            if text[i] != b'\\' {
+                word.push(text[i]);
+                i += 1;
+                continue;
+            }
+            let (byte, size) = match *text.get(i + 1)? {
+                b'n' => (b'\n', 2),
+                b'r' => (b'\r', 2),
+                b't' => (b'\t', 2),
+                b'a' => (7, 2),
+                b'b' => (8, 2),
+                b'x' => {
+                    let digits = std::str::from_utf8(text.get(i + 2..i + 4)?).ok()?;
+                    (u8::from_str_radix(digits, 16).ok()?, 4)
+                }
+                byte => (byte, 2),
+            };
+            word.push(byte);
+            i += size;
+        }
+        words.push(word);
+        // The closing quote and the space behind it.
+        i += 2;
+    }
+    Some(words)
+}
