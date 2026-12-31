@@ -1,0 +1,79 @@
+//! Finds a master by its sentinels: `sentinel MASTER_URL REPLICA_URL SENTINEL_URL SENTINEL_URL`.
+
+#![dialect(Rust)]
+
+use redis::*;
+use std::thread;
+use std::time::{Duration, Instant};
+
+const SECOND: Duration = Duration::from_secs(1);
+
+fn main() {
+    let urls: Vec<String> = std::env::args().skip(1).collect();
+    let options: Vec<Options> = urls.iter().map(|url| Options::parse(url).unwrap()).collect();
+    let ports: Vec<u16> = urls.iter().map(|url| url.rsplit_once(':').unwrap().1.parse::<u16>().unwrap()).collect();
+    let host = "127.0.0.1";
+    Client::connect(&options[1]).unwrap().replicaof(host, ports[0]).unwrap();
+
+    for watcher in &options[2..] {
+        let mut c = Client::connect(watcher).unwrap();
+        c.sentinel_monitor("main", host, ports[0], 1).unwrap();
+        c.sentinel_set("main", &[("down-after-milliseconds", "1000"), ("failover-timeout", "5000")]).unwrap();
+    }
+    let mut c = Client::connect(&options[2]).unwrap();
+    until("the sentinels find each other and the replica", || {
+        c.sentinel_sentinels("main").unwrap().len() == 1 && c.sentinel_replicas("main").unwrap().len() == 1
+    });
+    assert_eq!(c.sentinel_get_master_addr_by_name("main").unwrap(), Some((host.to_string(), ports[0])));
+    assert_eq!(c.sentinel_get_master_addr_by_name("none").unwrap(), None);
+    assert_eq!(c.sentinel_master("main").unwrap()["name"], "main");
+    assert_eq!(c.sentinel_masters().unwrap().len(), 1);
+    assert!(c.sentinel_ckquorum("main").unwrap().starts_with("OK"));
+    assert_eq!(c.sentinel_myid().unwrap().len(), 40);
+    c.sentinel_config_set("resolve-hostnames", "no").unwrap();
+    assert_eq!(c.sentinel_config_get("resolve-hostnames").unwrap()["resolve-hostnames"], "no");
+    c.sentinel_flushconfig().unwrap();
+    println!("commands for a sentinel passed");
+
+    // The first one isn't there, so the next is asked.
+    let mut watchers = vec![Options::new("127.0.0.1:1")];
+    watchers.extend(options[2..].iter().cloned());
+    let sentinel = Sentinel::new(watchers);
+    assert!(matches!(sentinel.master_address("none"), Err(Error::Sentinel(_))));
+    let plain = Options::new("");
+    sentinel.master("main", &plain).unwrap().set("found", "1").unwrap();
+    until("the replica is ready", || match sentinel.replica("main", &plain) {
+        Ok(mut replica) => replica.get("found").unwrap() == Some(1),
+        Err(_) => false,
+    });
+    let pool = Pool::of_master(sentinel.clone(), "main", plain.clone(), 2);
+    pool.get(SECOND).unwrap().set("found", "2").unwrap();
+
+    until("a failover starts", || c.sentinel_failover("main").is_ok());
+    until("the replica is the master", || {
+        matches!(sentinel.master_address("main"), Ok((_, port)) if port == ports[1])
+            && sentinel.master("main", &plain).is_ok()
+    });
+    // The old master takes writes until a sentinel tells it to follow, and then it loses them.
+    let mut master = Client::connect(&options[1]).unwrap();
+    until("the pool follows", || {
+        if let Ok(mut client) = pool.get(SECOND) {
+            let _ = client.set("found", "3");
+        }
+        master.get("found").unwrap() == Some(3)
+    });
+    println!("a failover passed");
+
+    assert_eq!(c.sentinel_reset("ma*").unwrap(), 1);
+    c.sentinel_remove("main").unwrap();
+    assert!(c.sentinel_masters().unwrap().is_empty());
+    println!("all sentinel checks passed");
+}
+
+fn until(what: &str, mut is_so: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while !is_so() {
+        assert!(start.elapsed() < SECOND * 30, "{what}");
+        thread::sleep(SECOND / 20);
+    }
+}

@@ -1,0 +1,405 @@
+//! Makes a cluster of six empty servers and uses it: `cluster URL URL URL URL URL URL`.
+
+#![dialect(Rust)]
+
+use redis::*;
+use std::collections::{BTreeMap, BTreeSet};
+use std::thread;
+use std::time::{Duration, Instant};
+
+const SECOND: Duration = Duration::from_secs(1);
+
+struct Node {
+    client: Client,
+    id: String,
+    host: String,
+    port: u16,
+}
+
+fn main() {
+    let urls: Vec<String> = std::env::args().skip(1).collect();
+    let mut nodes: Vec<Node> = urls.iter().map(|url| node(url)).collect();
+    slots();
+    form(&mut nodes);
+    println!("the cluster is up");
+    single(&mut nodes);
+    println!("commands for a node passed");
+
+    let mut cluster = Cluster::open(&[urls[0].as_str()]).unwrap();
+    whole(&mut cluster);
+    grouped(&mut cluster);
+    messages(&mut cluster);
+    println!("commands for the cluster passed");
+    moves(&mut nodes, &mut cluster);
+    println!("a moving slot passed");
+    failovers(&mut nodes, &mut cluster);
+    println!("failovers passed");
+    leaves(&mut nodes);
+    coverage(&mut nodes);
+    println!("all cluster checks passed");
+}
+
+fn node(url: &str) -> Node {
+    let options = Options::parse(url).unwrap();
+    let (host, port) = match &options.address {
+        Address::Tcp(address) => {
+            let (host, port) = address.rsplit_once(':').unwrap();
+            (host.to_string(), port.parse::<u16>().unwrap())
+        }
+        Address::Unix(_) => panic!("a node needs a port"),
+    };
+    let mut client = Client::connect(&options).unwrap();
+    let id = client.cluster_myid().unwrap();
+    Node { client, id, host, port }
+}
+
+fn until(what: &str, mut is_so: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while !is_so() {
+        assert!(start.elapsed() < SECOND * 20, "{what}");
+        thread::sleep(SECOND / 50);
+    }
+}
+
+fn slots() {
+    assert_eq!(slot(b"123456789"), 0x31c3);
+    assert_eq!(slot(b"{user1000}.following"), slot(b"user1000"));
+    assert_eq!(slot(b"foo{{bar}}zap"), slot(b"{bar"));
+    assert_ne!(slot(b"foo{}{bar}"), slot(b"bar"));
+}
+
+fn form(nodes: &mut [Node]) {
+    // The last one tries things out before it joins.
+    let last = &mut nodes[5].client;
+    last.cluster_addslots(&[1, 2, 3]).unwrap();
+    last.cluster_delslots(&[2]).unwrap();
+    last.cluster_flushslots().unwrap();
+
+    for (i, node) in nodes.iter_mut().enumerate() {
+        node.client.cluster_set_config_epoch(i as u64 + 1).unwrap();
+    }
+    for (i, range) in [(0, 5460), (5461, 10922), (10923, 16383)].into_iter().enumerate() {
+        nodes[i].client.cluster_addslotsrange(&[range]).unwrap();
+    }
+    let places: Vec<(String, u16)> = nodes[1..].iter().map(|node| (node.host.clone(), node.port)).collect();
+    for (host, port) in &places {
+        nodes[0].client.cluster_meet(host, *port).unwrap();
+    }
+    until("the nodes meet", || nodes.iter_mut().all(|node| is_up(&mut node.client)));
+    for i in 0..3 {
+        let master = nodes[i].id.clone();
+        nodes[i + 3].client.cluster_replicate(&master).unwrap();
+    }
+    until("the replicas are known", || nodes.iter_mut().all(|node| has_replicas(&mut node.client)));
+    until("the replicas follow", || {
+        nodes[3..].iter_mut().all(|node| {
+            node.client.info_of(&["replication"]).unwrap().get("master_link_status") == Some("up")
+        })
+    });
+}
+
+fn is_up(client: &mut Client) -> bool {
+    let info = client.cluster_info().unwrap();
+    info.get("cluster_state") == Some("ok") && info.get("cluster_known_nodes") == Some("6")
+}
+
+fn has_replicas(client: &mut Client) -> bool {
+    // The first slot, the last one, the master and its replica.
+    let ranges = client.cluster_slots().unwrap();
+    ranges.len() == 3 && ranges.iter().all(|range| range.len() == 4)
+}
+
+fn single(nodes: &mut [Node]) {
+    let (id, replica) = (nodes[0].id.clone(), nodes[3].id.clone());
+    let c = &mut nodes[0].client;
+    for key in ["a", "{b}c", "", "{}x", "foo{bar}{zap}"] {
+        assert_eq!(c.cluster_keyslot(key).unwrap(), slot(key.as_bytes()));
+    }
+    // `b` is in slot 3300, on the first node.
+    c.set("b", "1").unwrap();
+    assert_eq!(c.cluster_countkeysinslot(3300).unwrap(), 1);
+    assert_eq!(c.cluster_getkeysinslot::<String>(3300, 10).unwrap(), vec!["b".to_string()]);
+    c.del(&["b"]).unwrap();
+    assert_eq!(c.set("a", "1").unwrap_err().code(), Some("MOVED"));
+    assert_eq!(c.cluster_nodes().unwrap().lines().count(), 6);
+    assert_eq!(c.cluster_replicas(&id).unwrap().len(), 1);
+    assert_eq!(c.cluster_slaves(&id).unwrap().len(), 1);
+    assert_eq!(c.cluster_count_failure_reports(&replica).unwrap(), 0);
+    assert!(!c.cluster_links().unwrap().is_empty());
+    assert_eq!(c.cluster_shards().unwrap().len(), 3);
+    assert!(!c.cluster_bumpepoch().unwrap().is_empty());
+    c.cluster_saveconfig().unwrap();
+    c.cluster_delslotsrange(&[(10, 12)]).unwrap();
+    c.cluster_addslotsrange(&[(10, 12)]).unwrap();
+    until("the slots are back", || nodes.iter_mut().all(|node| is_up(&mut node.client)));
+    until("the slots are known", || nodes.iter_mut().all(|node| has_replicas(&mut node.client)));
+
+    let c = &mut nodes[3].client;
+    assert_eq!(c.get::<String, _>("b").unwrap_err().code(), Some("MOVED"));
+    c.readonly().unwrap();
+    assert_eq!(c.get::<String, _>("b").unwrap(), None);
+    c.readwrite().unwrap();
+    assert_eq!(c.get::<String, _>("b").unwrap_err().code(), Some("MOVED"));
+}
+
+fn whole(c: &mut Cluster) {
+    assert_eq!((c.masters().len(), c.replicas().len()), (3, 3));
+    let names: Vec<String> = (0..300).map(|i| format!("k{i}")).collect();
+    for (i, name) in names.iter().enumerate() {
+        c.set(name, i).unwrap();
+    }
+    for address in c.masters() {
+        assert!(c.node(&address).unwrap().dbsize().unwrap() > 50);
+    }
+    assert_eq!(c.dbsize().unwrap(), 300);
+    let mut asked = names.clone();
+    asked.insert(7, "none".to_string());
+    let values: Vec<Option<usize>> = c.mget(&asked).unwrap();
+    let mut expected: Vec<Option<usize>> = (0..300).map(Some).collect();
+    expected.insert(7, None);
+    assert_eq!(values, expected);
+    let found: BTreeSet<String> = c.keys("k*").unwrap().into_iter().collect();
+    assert_eq!(found.len(), 300);
+    let found: Vec<String> = Cluster::scan_all(c, ScanOptions::matching("k1*")).unwrap();
+    assert_eq!(found.into_iter().collect::<BTreeSet<String>>().len(), 111);
+    assert_eq!(c.exists(&names).unwrap(), 300);
+    assert_eq!(c.touch(&asked).unwrap(), 300);
+    assert_eq!(c.del(&names[..100]).unwrap(), 100);
+    assert_eq!(c.unlink(&names[..200]).unwrap(), 100);
+    assert!(c.randomkey::<String>().unwrap().is_some());
+    c.mset(&[("m1", "a"), ("m2", "b"), ("m3", "c")]).unwrap();
+    assert_eq!(c.mget(&["m3", "m1"]).unwrap(), vec![Some("c".to_string()), Some("a".to_string())]);
+    c.ping().unwrap();
+    assert!(matches!(c.info(), Err(Error::Refused(_))));
+    assert!(matches!(c.scan::<String>(0, ScanOptions::default()), Err(Error::Refused(_))));
+
+    // Every master gets the script.
+    let script = Script::load(c, "return redis.call('get', KEYS[1])").unwrap();
+    assert_eq!(c.script_exists(&[script.hash(), "0"]).unwrap(), vec![true, false]);
+    let nothing: [&str; 0] = [];
+    for name in ["m1", "m2", "m3"] {
+        let direct: String = c.get(name).unwrap().unwrap();
+        assert_eq!(script.run::<String, _, _, _>(c, &[name], &nothing).unwrap(), direct);
+    }
+
+    // Keys that aren't the first argument.
+    c.zadd("{z}1", &[(1.0, "a")]).unwrap();
+    c.zadd("{z}2", &[(2.0, "a")]).unwrap();
+    assert_eq!(c.zunion::<String, _>(&["{z}1", "{z}2"], CombineOptions::default()).unwrap(), vec!["a".to_string()]);
+    assert_eq!(c.zinterstore("{z}3", &["{z}1", "{z}2"], CombineOptions::default()).unwrap(), 1);
+    assert_eq!(c.bitop(BitOperation::Or, "{b}1", &["{b}2"]).unwrap(), 0);
+    for name in ["s1", "s2", "s3", "s4"] {
+        c.xadd(name, "1-1", &[("f", "v")]).unwrap();
+        c.xgroup_create(name, "g", "0", false).unwrap();
+        let read: Vec<(String, Vec<Entry>)> = c.xread(&[(name, "0")], ReadOptions::default()).unwrap();
+        assert_eq!((read[0].0.as_str(), read[0].1.len()), (name, 1));
+        let read: Vec<(String, Vec<Entry>)> =
+            c.xreadgroup("g", "one", &[(name, ">")], ReadOptions::default()).unwrap();
+        assert_eq!(read[0].1.len(), 1);
+        assert_eq!(c.object_encoding(name).unwrap(), Some("stream".to_string()));
+        assert!(c.memory_usage(name, None).unwrap().is_some());
+        assert_eq!(c.lmpop::<String, String, _>(&[format!("l{name}")], Side::Left, 1).unwrap(), None);
+    }
+    assert_eq!(c.sunion::<String, _>(&["x", "y"]).unwrap_err().code(), Some("CROSSSLOT"));
+
+    c.read_from_replicas(true);
+    for name in &names[200..] {
+        let value: Option<usize> = c.get(name).unwrap();
+        assert_eq!(value, Some(name[1..].parse::<usize>().unwrap()));
+    }
+    for address in c.replicas() {
+        let stats = c.node(&address).unwrap().info_of(&["commandstats"]).unwrap();
+        assert!(stats.get("cmdstat_get").is_some());
+    }
+    c.set("k0", "9").unwrap();
+    c.read_from_replicas(false);
+    assert_eq!(c.get("k0").unwrap(), Some(9));
+    c.flushall(Flush::Now).unwrap();
+    assert_eq!(c.dbsize().unwrap(), 0);
+    assert_eq!(c.randomkey::<String>().unwrap(), None);
+}
+
+fn grouped(c: &mut Cluster) {
+    let mut all = pipe();
+    for i in 0..500 {
+        all.set(format!("p{i}"), i).incr(format!("p{i}"));
+    }
+    all.dbsize().hget("p1", "f");
+    let replies = all.execute(c).unwrap();
+    for i in 0..500 {
+        assert_eq!(replies[2 * i + 1], Value::Integer(i as i64 + 1));
+    }
+    assert!(matches!(&replies[1001], Value::Error(message) if message.starts_with("WRONGTYPE")));
+
+    // The commands around one for several keys or nodes keep their places.
+    type Number = Option<i64>;
+    let (_, first, gone, _, second, count, _, last): ((), Number, i64, (), Number, i64, (), Number) = pipe()
+        .mset(&[("o1", 1), ("o2", 1), ("o3", 1)])
+        .get("o1")
+        .del(&["o1", "o2", "o3"])
+        .set("o1", 2)
+        .get("o1")
+        .exists(&["o1", "o2", "o3"])
+        .mset(&[("o1", 3), ("o2", 3)])
+        .get("o1")
+        .query(c)
+        .unwrap();
+    assert_eq!((first, gone, second, count, last), (Some(1), 3, Some(2), 1, Some(3)));
+    assert_eq!(c.msetnx(&[("o1", 4), ("fresh", 4)]).unwrap_err().code(), Some("CROSSSLOT"));
+    assert_eq!(c.exists(&["fresh"]).unwrap(), 0);
+    for name in ["MULTI", "ASKING", "SUBSCRIBE"] {
+        assert!(matches!(c.command(&cmd(name)), Err(Error::Refused(_))));
+    }
+    watches(c);
+
+    let done: Option<(i64, i64)> = pipe().incr("{t}1").incrby("{t}2", 5).transaction(c).unwrap();
+    assert_eq!(done, Some((1, 5)));
+    assert!(matches!(pipe().incr("t1").incr("t2").transaction::<(i64, i64), _>(c), Err(Error::Refused(_))));
+    let lock = Lock::acquire(c, "lock", SECOND * 5, Duration::ZERO).unwrap().unwrap();
+    assert!(lock.release(c).unwrap());
+}
+
+fn watches(c: &mut Cluster) {
+    let address = c.master_of("{v}1").unwrap();
+    let mut other = Client::connect(&Options::new(&address)).unwrap();
+    let add = |c: &mut Cluster| pipe().incr("{v}1").transaction::<(i64,), _>(c).unwrap();
+    c.set("{v}1", 1).unwrap();
+    c.watch(&["{v}1", "{v}2"]).unwrap();
+    assert_eq!(add(c), Some((2,)));
+    c.watch(&["{v}2"]).unwrap();
+    other.set("{v}2", "changed").unwrap();
+    assert_eq!(add(c), None);
+    assert_eq!(add(c), Some((3,)));
+    c.watch(&["{v}2"]).unwrap();
+    other.set("{v}2", "again").unwrap();
+    c.unwatch().unwrap();
+    assert_eq!(add(c), Some((4,)));
+
+    // A watch on another slot couldn't be kept.
+    c.watch(&["elsewhere"]).unwrap();
+    assert!(matches!(pipe().incr("{v}1").transaction::<(i64,), _>(c), Err(Error::Refused(_))));
+    c.unwatch().unwrap();
+    // The connection that watched is cut, so nobody knows what changed.
+    c.watch(&["{v}2"]).unwrap();
+    let id = c.node(&address).unwrap().client_id().unwrap();
+    other.client_kill(KillOptions { id: Some(id), ..Default::default() }).unwrap();
+    assert_eq!(add(c), None);
+    assert_eq!(add(c), Some((5,)));
+}
+
+fn messages(c: &mut Cluster) {
+    for channel in ["one", "two", "three", "four"] {
+        let mut subscriber = c.subscriber(channel).unwrap();
+        subscriber.ssubscribe(&[channel]).unwrap();
+        assert_eq!(c.spublish(channel, "hi").unwrap(), 1);
+        assert_eq!(subscriber.next().unwrap().payload, b"hi");
+        subscriber.subscribe(&["all"]).unwrap();
+        c.publish("all", "everyone").unwrap();
+        assert_eq!(subscriber.next().unwrap().payload, b"everyone");
+    }
+}
+
+/// Moves the slot of `{m}` from the node that has it to another one, while it is in use.
+fn moves(nodes: &mut [Node], cluster: &mut Cluster) {
+    let moving = slot(b"m");
+    let address = cluster.master_of("m").unwrap();
+    let from = nodes.iter().position(|node| address.ends_with(&format!(":{}", node.port))).unwrap();
+    let to = (from + 1) % 3;
+    let (from_id, to_id) = (nodes[from].id.clone(), nodes[to].id.clone());
+    let (host, port) = (nodes[to].host.clone(), nodes[to].port);
+    cluster.set("{m}1", "a").unwrap();
+    cluster.set("{m}2", "b").unwrap();
+    cluster.watch(&["{m}2"]).unwrap();
+    let kept: BTreeMap<String, String> = [("f".to_string(), "v".to_string())].into_iter().collect();
+
+    nodes[to].client.cluster_setslot_importing(moving, &from_id).unwrap();
+    nodes[from].client.cluster_setslot_migrating(moving, &to_id).unwrap();
+    nodes[from].client.migrate(&host, port, &["{m}1"], 0, 5000, MigrateOptions::default()).unwrap();
+    // The first has moved already, the second hasn't, and a new one goes to the new node.
+    assert_eq!(cluster.get("{m}1").unwrap(), Some("a".to_string()));
+    assert_eq!(cluster.get("{m}2").unwrap(), Some("b".to_string()));
+    cluster.hset("{m}3", &[("f", "v")]).unwrap();
+    assert_eq!(cluster.hgetall::<BTreeMap<String, String>, _>("{m}3").unwrap(), kept);
+    let replies = pipe().get("{m}1").get("{m}2").get("other").execute(cluster).unwrap();
+    assert_eq!(replies, vec![Value::Bytes(b"a".to_vec()), Value::Bytes(b"b".to_vec()), Value::Null]);
+    nodes[to].client.asking().unwrap();
+    assert_eq!(nodes[to].client.get("{m}1").unwrap(), Some("a".to_string()));
+
+    // Both keys at once have to wait until the second has moved too.
+    thread::scope(|scope| {
+        let source = &mut nodes[from].client;
+        scope.spawn(move || {
+            thread::sleep(SECOND / 5);
+            source.migrate(&host, port, &["{m}2"], 0, 5000, MigrateOptions::default()).unwrap();
+        });
+        assert_eq!(cluster.mget(&["{m}1", "{m}2"]).unwrap(), vec![Some("a".to_string()), Some("b".to_string())]);
+    });
+    for i in [to, from, 3 - from - to] {
+        nodes[i].client.cluster_setslot_node(moving, &to_id).unwrap();
+    }
+    // The client still has the old map, and what it watched was there.
+    assert_eq!(pipe().get("{m}2").transaction::<(Option<String>,), _>(cluster).unwrap(), None);
+    let done: Option<(Option<String>, i64)> = pipe().get("{m}2").incr("{m}4").transaction(cluster).unwrap();
+    assert_eq!(done, Some((Some("b".to_string()), 1)));
+    assert!(cluster.master_of("m").unwrap().ends_with(&format!(":{}", nodes[to].port)));
+
+    nodes[to].client.cluster_setslot_migrating(moving, &from_id).unwrap();
+    nodes[to].client.cluster_setslot_stable(moving).unwrap();
+}
+
+fn failovers(nodes: &mut [Node], cluster: &mut Cluster) {
+    let is_master = |client: &mut Client| client.role().unwrap()[0] == Value::Bytes(b"master".to_vec());
+    let write = |cluster: &mut Cluster, round: i64| {
+        for i in 0..100 {
+            cluster.set(format!("w{i}"), round * 1000 + i).unwrap();
+        }
+        for i in 0..100 {
+            assert_eq!(cluster.get(format!("w{i}")).unwrap(), Some(round * 1000 + i));
+        }
+    };
+    write(cluster, 1);
+    for (i, way) in [ClusterFailover::Default, ClusterFailover::Force].into_iter().enumerate() {
+        nodes[i + 3].client.cluster_failover(way).unwrap();
+        // It goes on meanwhile.
+        write(cluster, i as i64 + 2);
+        until("the replica takes over", || is_master(&mut nodes[i + 3].client));
+        write(cluster, i as i64 + 4);
+    }
+
+    // And without the old master, which is gone for good.
+    let gone = Client::connect(&Options::new(&format!("{}:{}", nodes[2].host, nodes[2].port))).unwrap();
+    gone.shutdown(Some(false)).unwrap();
+    let replica = &mut nodes[5].client;
+    replica.cluster_failover(ClusterFailover::TakeOver).unwrap();
+    until("the last replica takes over", || is_master(replica));
+    // A connection that was open breaks once, since nobody knows whether the command ran.
+    for i in 0..100 {
+        if let Err(error) = cluster.set(format!("w{i}"), 0) {
+            assert!(matches!(error, Error::Io(_)), "{error}");
+        }
+    }
+    write(cluster, 6);
+}
+
+fn leaves(nodes: &mut [Node]) {
+    let id = nodes[0].id.clone();
+    // The first node is a replica by now.
+    nodes[0].client.cluster_reset(ClusterReset::Soft).unwrap();
+    nodes[1].client.cluster_forget(&id).unwrap();
+}
+
+fn coverage(nodes: &mut [Node]) {
+    let names = nodes[0].client.command_list().unwrap();
+    let mut called = BTreeSet::new();
+    for (i, node) in nodes.iter_mut().enumerate() {
+        if i != 2 {
+            called.extend(node.client.info_of(&["commandstats"]).unwrap().0.into_keys());
+        }
+    }
+    let uncalled: Vec<&String> = names
+        .iter()
+        .filter(|name| name.starts_with("cluster|") && *name != "cluster|help")
+        .filter(|name| !called.contains(&format!("cmdstat_{name}")))
+        .collect();
+    assert!(uncalled.is_empty(), "never called: {uncalled:?}");
+}
