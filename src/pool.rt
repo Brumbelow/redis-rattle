@@ -1,0 +1,103 @@
+//! Connections that threads share.
+
+#![dialect(Rust)]
+
+use crate::client::Client;
+use crate::error::{Error, Result};
+use crate::options::Options;
+use std::ops::{Deref, DerefMut};
+use std::sync::{Condvar, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+pub struct Pool {
+    options: Options,
+    most: usize,
+    shared: Mutex<Shared>,
+    returned: Condvar,
+}
+
+struct Shared {
+    idle: Vec<Client>,
+    /// How many connections there are, in use or idle.
+    count: usize,
+}
+
+impl Pool {
+    /// Makes connections as they are needed, but never more than `most` at a time.
+    pub fn new(options: Options, most: usize) -> Pool {
+        let shared = Mutex::new(Shared { idle: Vec::new(), count: 0 });
+        Pool { options, most, shared, returned: Condvar::new() }
+    }
+
+    /// Lends a connection, and waits up to `patience` for one to come back if all are in use.
+    pub fn get(&self, patience: Duration) -> Result<Pooled<'_>> {
+        let start = Instant::now();
+        let mut shared = self.lock();
+        loop {
+            while let Some(client) = shared.idle.pop() {
+                if client.is_quiet() {
+                    return Ok(Pooled { pool: self, client: Some(client) });
+                }
+                shared.count -= 1;
+            }
+            if shared.count < self.most {
+                // Another thread mustn't wait for this one to connect.
+                shared.count += 1;
+                drop(shared);
+                let mut lent = Pooled { pool: self, client: None };
+                lent.client = Some(Client::connect(&self.options)?);
+                return Ok(lent);
+            }
+            let waited = start.elapsed();
+            if waited >= patience {
+                return Err(Error::Busy);
+            }
+            shared = match self.returned.wait_timeout(shared, patience - waited) {
+                Ok((shared, _)) => shared,
+                Err(poisoned) => poisoned.into_inner().0,
+            };
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Shared> {
+        match self.shared.lock() {
+            Ok(shared) => shared,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+}
+
+/// A connection on loan. It goes back when this is dropped, unless it failed or has a reply, a transaction, a
+/// `WATCH` or a changed setting left on it. Such a connection is closed.
+pub struct Pooled<'a> {
+    pool: &'a Pool,
+    /// None only while it is being made.
+    client: Option<Client>,
+}
+
+impl Deref for Pooled<'_> {
+    type Target = Client;
+
+    fn deref(&self) -> &Client {
+        self.client.as_ref().expect("a lent connection")
+    }
+}
+
+impl DerefMut for Pooled<'_> {
+    fn deref_mut(&mut self) -> &mut Client {
+        self.client.as_mut().expect("a lent connection")
+    }
+}
+
+impl Drop for Pooled<'_> {
+    fn drop(&mut self) {
+        let client = self.client.take();
+        let mut shared = self.pool.lock();
+        match client {
+            Some(client) if client.is_as_new() => shared.idle.push(client),
+            _ => shared.count -= 1,
+        }
+        drop(shared);
+        self.pool.returned.notify_one();
+    }
+}
