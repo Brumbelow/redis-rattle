@@ -10,6 +10,7 @@ use crate::slot::{SLOTS, slot};
 use crate::table::Table;
 use crate::value::Value;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 use std::time::Duration;
 
 /// How often a command follows the cluster to another node or waits for it.
@@ -22,7 +23,7 @@ pub(crate) fn delay(attempt: usize) -> Duration {
 }
 
 pub(crate) struct Shape {
-    pub(crate) table: Table,
+    pub(crate) table: Arc<Table>,
     shards: Vec<Shard>,
     /// Each slot's place in `shards`.
     slots: Vec<Option<usize>>,
@@ -37,6 +38,12 @@ pub(crate) struct Shape {
 pub(crate) struct Shard {
     pub(crate) master: String,
     replicas: Vec<String>,
+}
+
+impl Shard {
+    pub(crate) fn has(&self, address: &str) -> bool {
+        self.master == address || self.replicas.iter().any(|replica| replica == address)
+    }
 }
 
 /// What a node's error asks for.
@@ -60,7 +67,14 @@ pub(crate) enum Request {
 
 impl Shape {
     pub(crate) fn new(table: Table) -> Shape {
-        Shape { table, shards: Vec::new(), slots: Vec::new(), reads_replicas: false, watched: BTreeMap::new(), turn: 0 }
+        Shape {
+            table: Arc::new(table),
+            shards: Vec::new(),
+            slots: Vec::new(),
+            reads_replicas: false,
+            watched: BTreeMap::new(),
+            turn: 0,
+        }
     }
 
     /// Reads CLUSTER SLOTS: the first slot, the last one, the master and then the replicas.
@@ -161,9 +175,11 @@ impl Shape {
             *slot = Some(place);
         }
     }
+}
 
+impl Table {
     pub(crate) fn request_policy(&self, command: &Command) -> Request {
-        let traits = match self.table.find(command) {
+        let traits = match self.find(command) {
             Some(traits) => traits,
             None => return Request::One,
         };
@@ -180,6 +196,50 @@ impl Shape {
             _ => Request::One,
         }
     }
+}
+
+/// The keys of a split command that are in one slot.
+pub(crate) struct Part {
+    pub(crate) command: Command,
+    /// Where they were in the whole command.
+    places: Vec<usize>,
+}
+
+/// Splits a command such as `mget` by the slots of its keys. Each key is at one of the places `keys`, and is followed
+/// by what belongs to it, up to `step` words in all.
+pub(crate) fn split(command: &Command, keys: &[usize], step: usize) -> Vec<Part> {
+    let words = command.words();
+    let mut parts: BTreeMap<u16, Part> = BTreeMap::new();
+    for key in keys {
+        let part = parts.entry(slot(&words[*key])).or_insert_with(|| Part {
+            command: Command { arguments: words[..keys[0]].to_vec() },
+            places: Vec::new(),
+        });
+        part.command.arguments.extend_from_slice(&words[*key..(*key + step).min(words.len())]);
+        part.places.push(*key);
+    }
+    parts.into_values().collect()
+}
+
+/// Makes one reply of those to the parts, which come in the same order.
+pub(crate) fn merge(
+    parts: &[Part],
+    replies: Vec<Value>,
+    keys: &[usize],
+    step: usize,
+    policy: Option<&str>,
+) -> Result<Value> {
+    if policy.is_some() {
+        return combine(replies, policy);
+    }
+    // One item for each key, in the keys' order.
+    let mut all = vec![Value::Null; keys.len()];
+    for (part, reply) in parts.iter().zip(replies) {
+        for (place, item) in part.places.iter().zip(Vec::<Value>::from_value(reply)?) {
+            all[(*place - keys[0]) / step] = item;
+        }
+    }
+    Ok(Value::Array(all))
 }
 
 pub(crate) fn at(options: &Options, address: &str) -> Options {

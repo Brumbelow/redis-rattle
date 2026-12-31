@@ -1,7 +1,7 @@
 //! The same client for async code. Its types have the names and the methods of those outside, and each method that
 //! talks to the server is `async`. The commands are methods of `Client`, `Cluster` and `Cached` themselves, and of
-//! `Shared`, which many callers can use at once. A `Pipeline` is the same one, with `query_async` and the like. Lua
-//! scripts are only debugged by the blocking `Debugger`.
+//! `Shared` and `SharedCluster`, which many callers can use at once. A `Pipeline` is the same one, with `query_async`
+//! and the like. Lua scripts are only debugged by the blocking `Debugger`.
 //!
 //! Any executor can run its futures. `block_on` is one, for a single thread, and `join_all` runs several at once there.
 //! One thread of the library's own waits for every socket, and each new connection takes a thread until it is made.
@@ -16,10 +16,12 @@ mod permits;
 mod reactor;
 mod run;
 mod shared;
+mod shared_cluster;
 mod socket;
 
 pub use run::{block_on, join_all, sleep, timeout};
 pub use shared::Shared;
+pub use shared_cluster::SharedCluster;
 
 use crate::cache::{Memory, cache};
 use crate::choices::{Expiry, ScanOptions, SetOptions, When};
@@ -40,7 +42,7 @@ use crate::scan::{Scan, Scanner};
 use crate::scan_all::scan_all;
 use crate::script::script;
 use crate::sentinel::sentinel;
-use crate::shape::{MOST_TRIES, Redirect, Request, Shape, at, combine, delay, redirect};
+use crate::shape::{MOST_TRIES, Redirect, Request, Shape, at, combine, delay, merge, redirect, split};
 use crate::slot::slot;
 use crate::stream::stream;
 use crate::subscriber::{Message, News, subscriber, words};
@@ -74,8 +76,8 @@ impl<'a, T> Query<'a, T> {
 }
 
 impl<T> Query<'static, T> {
-    pub(crate) fn shared(connection: Shared, command: Command) -> Query<'static, T> {
-        Query { future: Box::pin(connection.ask(command)), kind: PhantomData }
+    pub(crate) fn of<F: Future<Output = Result<Value>> + Send + 'static>(future: F) -> Query<'static, T> {
+        Query { future: Box::pin(future), kind: PhantomData }
     }
 }
 

@@ -61,7 +61,20 @@ struct State {
     waker: Option<Waker>,
 }
 
-type Answer = Giver<Result<Vec<Value>>>;
+/// Why commands got no replies.
+pub(crate) struct Failure {
+    pub(crate) error: Error,
+    /// Whether the server may have run them.
+    pub(crate) was_sent: bool,
+}
+
+impl From<Failure> for Error {
+    fn from(failure: Failure) -> Error {
+        failure.error
+    }
+}
+
+type Answer = Giver<std::result::Result<Vec<Value>, Failure>>;
 
 /// Commands that go together.
 struct Asked {
@@ -87,9 +100,18 @@ impl Shared {
 
     async fn start(server: Server) -> Result<Shared> {
         let client = server.connect().await?;
+        Shared::begin(server, Some(client), false)
+    }
+
+    /// Connects to a node of a cluster when there is a first command for it. `reads` lets a replica answer.
+    pub(crate) fn of_node(options: Options, reads: bool) -> Result<Shared> {
+        Shared::begin(Server::new(options, None), None, reads)
+    }
+
+    fn begin(server: Server, first: Option<Client>, reads: bool) -> Result<Shared> {
         let state = State { asked: Vec::new(), is_over: false, waker: None };
         let line = Arc::new(Line { state: Mutex::new(state) });
-        spawn(serve(server, Arc::clone(&line), client))?;
+        spawn(serve(server, Arc::clone(&line), first, reads))?;
         Ok(Shared { handle: Arc::new(Handle { line }) })
     }
 
@@ -102,7 +124,7 @@ impl Shared {
         }
     }
 
-    async fn exchange(&self, commands: &[Command]) -> Result<Vec<Value>> {
+    pub(crate) async fn exchange(&self, commands: &[Command]) -> std::result::Result<Vec<Value>, Failure> {
         if commands.is_empty() {
             return Ok(Vec::new());
         }
@@ -119,7 +141,7 @@ impl Shared {
 impl Connection for Shared {
     async fn pipeline(&mut self, commands: &[Command]) -> Result<Vec<Value>> {
         check(commands)?;
-        self.exchange(commands).await
+        Ok(self.exchange(commands).await?)
     }
 
     async fn transaction(&mut self, commands: &[Command]) -> Result<Option<Vec<Value>>> {
@@ -128,7 +150,7 @@ impl Connection for Shared {
 }
 
 /// Refuses what the others would notice.
-fn check(commands: &[Command]) -> Result<()> {
+pub(crate) fn check(commands: &[Command]) -> Result<()> {
     for command in commands {
         if command.effect() != Effect::Nothing {
             return Err(Error::Refused("the command changes the connection, which others share"));
@@ -202,8 +224,8 @@ impl Future for Either<'_> {
 }
 
 /// The job: it goes on with one connection after another until nobody is there any more.
-async fn serve(server: Server, line: Arc<Line>, first: Client) {
-    let mut next = Some(first);
+async fn serve(server: Server, line: Arc<Line>, first: Option<Client>, reads: bool) {
+    let mut next = first;
     loop {
         let client = match next.take() {
             Some(client) => client,
@@ -212,11 +234,11 @@ async fn serve(server: Server, line: Arc<Line>, first: Client) {
                 if locked(&line.state).is_over {
                     return;
                 }
-                match server.connect().await {
+                match connect(&server, reads).await {
                     Ok(client) => client,
                     Err(error) => {
                         let asked = line.take().unwrap_or_default();
-                        fail(asked.into_iter().map(|asked| asked.answer).collect(), &error);
+                        fail(asked.into_iter().map(|asked| asked.answer).collect(), &error, false);
                         continue;
                     }
                 }
@@ -235,15 +257,23 @@ async fn serve(server: Server, line: Arc<Line>, first: Client) {
             Ok(false) => return,
             Err(error) => {
                 link.client.close();
-                fail(link.due.into_iter().map(|due| due.answer).collect(), &error);
+                fail(link.due.into_iter().map(|due| due.answer).collect(), &error, true);
             }
         }
     }
 }
 
-fn fail(answers: Vec<Answer>, error: &Error) {
+async fn connect(server: &Server, reads: bool) -> Result<Client> {
+    let mut client = server.connect().await?;
+    if reads {
+        client.let_read().await?;
+    }
+    Ok(client)
+}
+
+fn fail(answers: Vec<Answer>, error: &Error, was_sent: bool) {
     for answer in answers {
-        if let Some(waker) = answer.give(Err(error.again())) {
+        if let Some(waker) = answer.give(Err(Failure { error: error.again(), was_sent })) {
             waker.wake();
         }
     }
@@ -306,7 +336,7 @@ impl Link {
                     bytes.extend_from_slice(&asked.bytes);
                     self.due.push_back(Due { first, count: asked.count, replies: Vec::new(), answer: asked.answer });
                 }
-                None => fail(vec![asked.answer], &Error::Closed),
+                None => fail(vec![asked.answer], &Error::Closed, false),
             }
         }
         self.client.stream.seal(bytes, &mut self.unsent)?;

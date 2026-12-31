@@ -2,7 +2,7 @@
 
 #![dialect(Rust)]
 
-use crate::asynchronous::{Cached, Client, Cluster, Query, Shared};
+use crate::asynchronous::{Cached, Client, Cluster, Query, Shared, SharedCluster};
 use crate::choices::*;
 use crate::command::{Argument, Command, cmd};
 use crate::connection::Connection;
@@ -35,20 +35,20 @@ macro_rules! async_commands {
     };
 }
 
-/// The same for a connection that is shared, whose commands don't borrow it.
+/// The same for a type that is shared, whose commands don't borrow it.
 macro_rules! shared_commands {
-    ($(
+    ($client:ident; $(
         $(#[$note:meta])*
         fn $name:ident $([$($out:ident)*])? <$($kind:ident),*>($($argument:ident: $type:ty),*) -> $reply:ty =
             $command:expr;
     )*) => {
-        impl Shared {
+        impl $client {
             $($(#[$note])*
             pub fn $name<$($($out: FromValue,)*)? $($kind: Argument),*>(
                 &self,
                 $($argument: $type),*
             ) -> Query<'static, $reply> {
-                Query::shared(self.clone(), $command)
+                Query::of(self.clone().ask($command))
             })*
         }
     };
@@ -88,6 +88,11 @@ macro_rules! commands {
             $($(#[$note])* fn $name $([$($out)*])? <$($kind),*>($($argument: $type),*) -> $reply = $command;)*
         }
         shared_commands! {
+            Shared;
+            $($(#[$note])* fn $name $([$($out)*])? <$($kind),*>($($argument: $type),*) -> $reply = $command;)*
+        }
+        shared_commands! {
+            SharedCluster;
             $($(#[$note])* fn $name $([$($out)*])? <$($kind),*>($($argument: $type),*) -> $reply = $command;)*
         }
 

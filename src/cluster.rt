@@ -9,7 +9,7 @@ use crate::connection::Connection;
 use crate::error::{Error, Result};
 use crate::from_value::FromValue;
 use crate::options::{Address, Options};
-use crate::shape::{MOST_TRIES, Redirect, Request, Shape, at, combine, delay, redirect};
+use crate::shape::{MOST_TRIES, Redirect, Request, Shape, at, combine, delay, merge, redirect, split};
 use crate::slot::slot;
 use crate::subscriber::Subscriber;
 use crate::table::Table;
@@ -323,33 +323,12 @@ macro_rules! cluster {
                 step: usize,
                 policy: Option<String>,
             ) -> Result<Value> {
-                let words = command.words();
-                let first = keys[0];
-                let mut groups: BTreeMap<u16, Vec<usize>> = BTreeMap::new();
-                for key in keys {
-                    groups.entry(slot(&words[*key])).or_default().push(*key);
-                }
+                let parts = split(command, keys, step);
                 let mut replies = Vec::new();
-                let mut in_place: Vec<Value> = vec![Value::Null; keys.len()];
-                for places in groups.values() {
-                    let mut part = Command { arguments: words[..first].to_vec() };
-                    for place in places {
-                        part.arguments.extend_from_slice(&words[*place..(*place + step).min(words.len())]);
-                    }
-                    let reply = $wait!(self.run(&part))?;
-                    if policy.is_some() {
-                        replies.push(reply);
-                        continue;
-                    }
-                    // One item for each key, in the keys' order.
-                    for (place, item) in places.iter().zip(Vec::<Value>::from_value(reply)?) {
-                        in_place[(*place - first) / step] = item;
-                    }
+                for part in &parts {
+                    replies.push($wait!(self.run(&part.command))?);
                 }
-                match policy {
-                    Some(policy) => combine(replies, Some(&policy)),
-                    None => Ok(Value::Array(in_place)),
-                }
+                merge(&parts, replies, keys, step, policy.as_deref())
             }
 
             $($async)? fn run_any(&mut self, command: &Command) -> Result<Value> {
@@ -364,7 +343,7 @@ macro_rules! cluster {
                     ),
                     None => return $wait!(self.run(command)),
                 };
-                match self.shape.request_policy(command) {
+                match self.shape.table.request_policy(command) {
                     Request::Shards => {
                         let masters = self.masters();
                         $wait!(self.run_on(&masters, command, response))
@@ -451,7 +430,7 @@ macro_rules! cluster {
                 let mut replies = vec![Value::Null; commands.len()];
                 let mut batch = Vec::new();
                 for (i, command) in commands.iter().enumerate() {
-                    let is_for_one = matches!(self.shape.request_policy(command), Request::One);
+                    let is_for_one = matches!(self.shape.table.request_policy(command), Request::One);
                     if command.effect() == Effect::Nothing && is_for_one {
                         batch.push(i);
                         continue;

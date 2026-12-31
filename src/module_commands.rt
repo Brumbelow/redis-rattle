@@ -2,7 +2,7 @@
 
 #![dialect(Rust)]
 
-use crate::asynchronous::{Cached, Client, Cluster, Query, Shared};
+use crate::asynchronous::{Cached, Client, Cluster, Query, Shared, SharedCluster};
 use crate::choices::When;
 use crate::command::{Argument, Command, cmd};
 use crate::commands::{async_commands, commands, shared_commands};
