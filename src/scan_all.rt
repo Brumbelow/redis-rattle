@@ -1,0 +1,78 @@
+//! Going through everything that a scan gives.
+
+#![dialect(Rust)]
+
+use crate::choices::ScanOptions;
+use crate::command::{Argument, Command, cmd};
+use crate::connection::Connection;
+use crate::error::Result;
+use crate::from_value::FromValue;
+use std::collections::VecDeque;
+
+/// Redis finds things in steps. What is there the whole time comes at least once, and may come twice. What is added or
+/// removed meanwhile may be missed.
+pub trait Scans: Connection + Sized {
+    fn scan_all<T: FromValue>(&mut self, options: ScanOptions) -> Everything<'_, Self, T> {
+        Everything::new(self, cmd("SCAN"), options)
+    }
+
+    /// A hash's fields and values.
+    fn hscan_all<T: FromValue, K: Argument>(&mut self, key: K, options: ScanOptions) -> Everything<'_, Self, T> {
+        Everything::new(self, cmd("HSCAN").arg(key), options)
+    }
+
+    fn sscan_all<T: FromValue, K: Argument>(&mut self, key: K, options: ScanOptions) -> Everything<'_, Self, T> {
+        Everything::new(self, cmd("SSCAN").arg(key), options)
+    }
+
+    /// A sorted set's members and scores.
+    fn zscan_all<T: FromValue, K: Argument>(&mut self, key: K, options: ScanOptions) -> Everything<'_, Self, T> {
+        Everything::new(self, cmd("ZSCAN").arg(key), options)
+    }
+}
+
+impl<C: Connection> Scans for C {}
+
+pub struct Everything<'a, C, T> {
+    connection: &'a mut C,
+    /// The command up to its cursor.
+    command: Command,
+    options: ScanOptions,
+    cursor: u64,
+    is_done: bool,
+    items: VecDeque<T>,
+}
+
+impl<'a, C: Connection, T: FromValue> Everything<'a, C, T> {
+    fn new(connection: &'a mut C, command: Command, options: ScanOptions) -> Everything<'a, C, T> {
+        Everything { connection, command, options, cursor: 0, is_done: false, items: VecDeque::new() }
+    }
+
+    fn step(&mut self) -> Result<()> {
+        let command = self.command.clone().arg(self.cursor).with(self.options.clone());
+        let (cursor, items): (u64, Vec<T>) = self.connection.query(&command)?;
+        self.cursor = cursor;
+        self.is_done = cursor == 0;
+        self.items.extend(items);
+        Ok(())
+    }
+}
+
+impl<C: Connection, T: FromValue> Iterator for Everything<'_, C, T> {
+    type Item = Result<T>;
+
+    fn next(&mut self) -> Option<Result<T>> {
+        loop {
+            if let Some(item) = self.items.pop_front() {
+                return Some(Ok(item));
+            }
+            if self.is_done {
+                return None;
+            }
+            if let Err(error) = self.step() {
+                self.is_done = true;
+                return Some(Err(error));
+            }
+        }
+    }
+}
