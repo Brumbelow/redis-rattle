@@ -1,0 +1,19 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+from Prim.Native.Nat use ℕ
+from Rattle.alloc.crate.declarations use alloc-Global-Value, vec-Vec-Value
+from Rattle.redis.crate.given use encode-encode-given
+from Rattle.redis.specs.Wire use bulks, command
+from RattleOwnership.References use MutValue
+from native.List use length
+from std.List use ◌++◌
+from std.Path use ◌≡◌
+
+abbrev pub encode-encode {𝓁} : encode-encode-given {𝓁, _}
+encode-encode = record {
+  loop-rest = λ now. now.out.old ++ bulks now.rest.now ≡ now.args.out.old ++ command now.args.arguments.now;
+  loop-rest-measure = λ now. length now.rest;
+}
+
+abbrev pub encode-decimal-size : MutValue (vec-Vec-Value ℕ alloc-Global-Value) → ℕ → ℕ
+encode-decimal-size _ number = number

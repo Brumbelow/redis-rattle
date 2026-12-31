@@ -1,0 +1,12 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.core.specs.Lemmas.Numbers.Decimal use last_digit
+from Rattle.redis.crate.needs use encode-decimal-returns-goal
+from std.List use append-nil, append_assoc
+
+pub ruleset default_tactic = (auto, append-nil, append_assoc)
+
+pub encode-decimal-returns {𝓁} : encode-decimal-returns-goal {𝓁}
+encode-decimal-returns known = grind (last_digit known.args.number, append_assoc)
