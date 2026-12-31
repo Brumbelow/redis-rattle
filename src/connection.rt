@@ -1,0 +1,36 @@
+//! What everything that talks to Redis can do.
+
+#![dialect(Rust)]
+
+use crate::command::Command;
+use crate::error::{Error, Result};
+use crate::from_value::FromValue;
+use crate::value::Value;
+
+pub trait Connection {
+    /// Sends the commands together. Each reply is in its command's place, and may be a `Value::Error`.
+    fn pipeline(&mut self, commands: &[Command]) -> Result<Vec<Value>>;
+
+    /// Runs the commands as one transaction. None means that a key under `watch` has changed, so nothing ran.
+    fn transaction(&mut self, commands: &[Command]) -> Result<Option<Vec<Value>>>;
+
+    fn command(&mut self, command: &Command) -> Result<Value> {
+        match self.pipeline(std::slice::from_ref(command))?.pop() {
+            Some(reply) => accept(reply),
+            None => Err(Error::Closed),
+        }
+    }
+
+    /// Sends one command and reads its reply as a `T`.
+    fn query<T: FromValue>(&mut self, command: &Command) -> Result<T> {
+        T::from_value(self.command(command)?)
+    }
+}
+
+pub(crate) fn accept(reply: Value) -> Result<Value> {
+    match reply {
+        Value::Error(message) => Err(Error::Redis(message)),
+        Value::Attributed(facts, value) => Ok(Value::Attributed(facts, Box::new(accept(*value)?))),
+        reply => Ok(reply),
+    }
+}

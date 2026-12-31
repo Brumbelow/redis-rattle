@@ -1,0 +1,57 @@
+//! Commands that are sent together.
+
+#![dialect(Rust)]
+
+use crate::command::Command;
+use crate::connection::{Connection, accept};
+use crate::error::Result;
+use crate::from_value::FromValue;
+use crate::value::Value;
+
+/// It has a method for each command, as in `pipe().set("a", 1).get("a").query(&mut client)`.
+#[derive(Clone, Debug, Default)]
+pub struct Pipeline {
+    commands: Vec<Command>,
+}
+
+/// An empty pipeline.
+pub fn pipe() -> Pipeline {
+    Pipeline::default()
+}
+
+impl Pipeline {
+    pub fn add(&mut self, command: Command) -> &mut Pipeline {
+        self.commands.push(command);
+        self
+    }
+
+    pub fn commands(&self) -> &[Command] {
+        &self.commands
+    }
+
+    /// Each reply is in its command's place, and may be a `Value::Error`.
+    pub fn execute<C: Connection>(&self, connection: &mut C) -> Result<Vec<Value>> {
+        connection.pipeline(&self.commands)
+    }
+
+    /// Reads the replies as a tuple or a list. If Redis refused a command, that is the error, but the others ran.
+    pub fn query<T: FromValue, C: Connection>(&self, connection: &mut C) -> Result<T> {
+        read(self.execute(connection)?)
+    }
+
+    /// Runs the commands as one transaction. None means that a key under `watch` has changed, so nothing ran.
+    pub fn transaction<T: FromValue, C: Connection>(&self, connection: &mut C) -> Result<Option<T>> {
+        match connection.transaction(&self.commands)? {
+            Some(replies) => Ok(Some(read(replies)?)),
+            None => Ok(None),
+        }
+    }
+}
+
+fn read<T: FromValue>(replies: Vec<Value>) -> Result<T> {
+    let mut accepted = Vec::new();
+    for reply in replies {
+        accepted.push(accept(reply)?);
+    }
+    T::from_value(Value::Array(accepted))
+}
