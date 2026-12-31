@@ -140,7 +140,8 @@ macro_rules! cluster {
                 };
                 if !is_good {
                     let mut client = $wait!(Client::connect(&at(&self.options, address)))?;
-                    if self.shape.reads_replicas && self.shape.is_replica(address) {
+                    // A master may become a replica later.
+                    if self.shape.reads_replicas {
                         $wait!(client.let_read())?;
                     }
                     self.clients.insert(address.to_string(), client);

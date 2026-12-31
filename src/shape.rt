@@ -106,10 +106,6 @@ impl Shape {
         self.shards.iter().flat_map(|shard| shard.replicas.iter().cloned()).collect()
     }
 
-    pub(crate) fn is_replica(&self, address: &str) -> bool {
-        self.shards.iter().any(|shard| shard.replicas.iter().any(|it| it == address))
-    }
-
     pub(crate) fn shard_of(&self, slot: u16) -> Option<&Shard> {
         self.shards.get((*self.slots.get(slot as usize)?)?)
     }
