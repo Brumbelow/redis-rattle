@@ -5,12 +5,15 @@
 use crate::client::Client;
 use crate::error::{Error, Result};
 use crate::options::Options;
+use crate::sentinel::Sentinel;
 use std::ops::{Deref, DerefMut};
 use std::sync::{Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 pub struct Pool {
     options: Options,
+    /// Finds the master, if the options' address isn't the server's.
+    sentinel: Option<(Sentinel, String)>,
     most: usize,
     shared: Mutex<Shared>,
     returned: Condvar,
@@ -25,8 +28,24 @@ struct Shared {
 impl Pool {
     /// Makes connections as they are needed, but never more than `most` at a time.
     pub fn new(options: Options, most: usize) -> Pool {
+        Pool::with(options, None, most)
+    }
+
+    /// Connects to whichever server is the master by that name. The options' own address isn't used.
+    pub fn of_master(sentinel: Sentinel, name: &str, options: Options, most: usize) -> Pool {
+        Pool::with(options, Some((sentinel, name.to_string())), most)
+    }
+
+    fn with(options: Options, sentinel: Option<(Sentinel, String)>, most: usize) -> Pool {
         let shared = Mutex::new(Shared { idle: Vec::new(), count: 0 });
-        Pool { options, most, shared, returned: Condvar::new() }
+        Pool { options, sentinel, most, shared, returned: Condvar::new() }
+    }
+
+    fn connect(&self) -> Result<Client> {
+        match &self.sentinel {
+            Some((sentinel, name)) => sentinel.master(name, &self.options),
+            None => Client::connect(&self.options),
+        }
     }
 
     /// Lends a connection, and waits up to `patience` for one to come back if all are in use.
@@ -34,7 +53,7 @@ impl Pool {
         let start = Instant::now();
         let mut shared = self.lock();
         loop {
-            while let Some(client) = shared.idle.pop() {
+            while let Some(mut client) = shared.idle.pop() {
                 if client.is_quiet() {
                     return Ok(Pooled { pool: self, client: Some(client) });
                 }
@@ -45,7 +64,7 @@ impl Pool {
                 shared.count += 1;
                 drop(shared);
                 let mut lent = Pooled { pool: self, client: None };
-                lent.client = Some(Client::connect(&self.options)?);
+                lent.client = Some(self.connect()?);
                 return Ok(lent);
             }
             let waited = start.elapsed();
