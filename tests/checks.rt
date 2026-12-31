@@ -1,0 +1,328 @@
+//! Checks the client against the server at the URL that it is given. With `--stand-in` the server is `server.py`,
+//! which can misbehave on demand.
+
+#![dialect(Rust)]
+
+use redis::{Client, Command, Error, Expiry, Options, Pool, Scan, Scanner, Subscriber, Value, encode, parse};
+use std::thread;
+use std::time::{Duration, Instant};
+
+const SECOND: Duration = Duration::from_secs(1);
+
+fn main() {
+    let arguments: Vec<String> = std::env::args().collect();
+    let url = arguments[1].as_str();
+    let options = Options::parse(url).unwrap();
+
+    urls();
+    encoding();
+    parsing();
+    values(&options);
+    pipelines(&options);
+    transactions(&options);
+    messages(&options);
+    pools(&options);
+    if arguments.len() > 2 {
+        splits(&options);
+        failures(&options);
+    }
+    println!("all checks passed");
+}
+
+fn urls() {
+    let options = Options::parse("redis://user:p%40ss@[::1]:7000/3").unwrap();
+    assert_eq!(options.address, "[::1]:7000");
+    assert_eq!(options.user.as_deref(), Some("user"));
+    assert_eq!(options.password.as_deref(), Some("p@ss"));
+    assert_eq!(options.database, 3);
+    assert_eq!(Options::parse("redis://[::1]").unwrap().address, "[::1]:6379");
+    assert_eq!(Options::parse("redis://host").unwrap().address, "host:6379");
+    for bad in ["host", "rediss://host", "redis://", "redis://host/x", "redis://word@host", "redis://:%4@host"] {
+        assert!(matches!(Options::parse(bad), Err(Error::Address(_))), "{bad}");
+    }
+}
+
+fn encoding() {
+    let mut out = b"x".to_vec();
+    encode(&mut out, &[b"SET".to_vec(), b"a\r\n$1".to_vec(), vec![], vec![7; 1000]]);
+    let mut expected = b"x*4\r\n$3\r\nSET\r\n$5\r\na\r\n$1\r\n$0\r\n\r\n$1000\r\n".to_vec();
+    expected.extend(vec![7; 1000]);
+    expected.extend(b"\r\n");
+    assert!(out == expected);
+}
+
+fn text(text: &str) -> Value {
+    Value::Bytes(text.as_bytes().to_vec())
+}
+
+fn parsing() {
+    let samples = [
+        (&b"+OK\r\n"[..], Value::Status("OK".to_string())),
+        (b"-ERR no\r\n", Value::Error("ERR no".to_string())),
+        (b":-42\r\n", Value::Integer(-42)),
+        (b"$5\r\na\r\nbc\r\n", text("a\r\nbc")),
+        (b"$0\r\n\r\n", text("")),
+        (b"$-1\r\n", Value::Null),
+        (b"*-1\r\n", Value::Null),
+        (b"_\r\n", Value::Null),
+        (b"#t\r\n", Value::Boolean(true)),
+        (b",1.5\r\n", Value::Double(1.5)),
+        (b",-inf\r\n", Value::Double(f64::NEG_INFINITY)),
+        (b"(-123456789012345678901234567890\r\n", Value::BigNumber("-123456789012345678901234567890".to_string())),
+        (b"!5\r\nERR x\r\n", Value::Error("ERR x".to_string())),
+        (b"=6\r\ntxt:hi\r\n", Value::Verbatim("txt".to_string(), b"hi".to_vec())),
+        (b"*0\r\n", Value::Array(vec![])),
+        (b"*2\r\n*1\r\n:1\r\n$1\r\nx\r\n", Value::Array(vec![Value::Array(vec![Value::Integer(1)]), text("x")])),
+        (b"%1\r\n+k\r\n~1\r\n#f\r\n", {
+            Value::Map(vec![(Value::Status("k".to_string()), Value::Set(vec![Value::Boolean(false)]))])
+        }),
+        (b">1\r\n:7\r\n", Value::Push(vec![Value::Integer(7)])),
+        (b"|1\r\n+a\r\n:1\r\n*1\r\n:2\r\n", {
+            let facts = vec![(Value::Status("a".to_string()), Value::Integer(1))];
+            Value::Attributed(facts, Box::new(Value::Array(vec![Value::Integer(2)])))
+        }),
+    ];
+    for (bytes, expected) in &samples {
+        assert_eq!(&parse(bytes).unwrap(), expected);
+        // Its end is found wherever the bytes are split, and never early.
+        for split in 0..bytes.len() {
+            let mut scanner = Scanner::new();
+            assert!(matches!(scanner.scan(&bytes[..split]), Scan::More));
+            let mut more = bytes.to_vec();
+            more.extend(b"+next\r\n");
+            assert!(matches!(scanner.scan(&more), Scan::Whole(size) if size == bytes.len()));
+        }
+    }
+
+    let bad = [
+        &b"\r\n"[..], b"?\r\n", b"+a\n", b"\n", b"$x\r\n", b"$\r\n", b"$-2\r\n", b"$+1\r\na\r\n", b"%-1\r\n",
+        b"$1\r\nabc", b"$99999999999999999999\r\n", b"*9999999999999\r\n",
+    ];
+    for bytes in bad {
+        assert!(matches!(Scanner::new().scan(bytes), Scan::Invalid), "{bytes:?}");
+        assert!(parse(bytes).is_err(), "{bytes:?}");
+    }
+    for bytes in [&b":1x\r\n"[..], b"#x\r\n", b",x\r\n", b"(1.5\r\n", b"(\r\n", b"_x\r\n", b"=2\r\nab\r\n", b"+\xff\r\n", b":1\r\n:2\r\n"] {
+        assert!(parse(bytes).is_err(), "{bytes:?}");
+    }
+
+    let mut deep = b"*1\r\n".repeat(1_000_000);
+    deep.extend(b":1\r\n");
+    assert!(matches!(Scanner::new().scan(&deep), Scan::Whole(size) if size == deep.len()));
+    assert!(matches!(parse(&deep), Err(Error::Protocol(_))));
+}
+
+fn values(options: &Options) {
+    let mut client = Client::connect(options).unwrap();
+    client.ping().unwrap();
+    let old = client.keys("check:*").unwrap();
+    if !old.is_empty() {
+        client.delete(&old).unwrap();
+    }
+
+    let odd: Vec<u8> = (0..=255).collect();
+    client.set("check:odd", &odd).unwrap();
+    assert_eq!(client.get("check:odd").unwrap(), Some(odd));
+    assert_eq!(client.get("check:none").unwrap(), None);
+    client.set("check:empty", "").unwrap();
+    assert_eq!(client.get("check:empty").unwrap(), Some(vec![]));
+    let large = vec![b'x'; 3_000_000];
+    client.set("check:large", &large).unwrap();
+    assert_eq!(client.get("check:large").unwrap(), Some(large));
+
+    client.set_with("check:short", "1", Expiry::After(SECOND * 100)).unwrap();
+    assert!(client.time_to_live("check:short").unwrap().unwrap() > SECOND * 90);
+    client.set_with("check:short", "2", Expiry::Unchanged).unwrap();
+    assert!(client.time_to_live("check:short").unwrap().is_some());
+    assert_eq!(client.time_to_live("check:odd").unwrap(), None);
+    assert!(client.expire("check:odd", SECOND * 100).unwrap());
+    assert!(!client.expire("check:none", SECOND).unwrap());
+    assert!(!client.set_new("check:short", "3", Expiry::Never).unwrap());
+    assert!(client.set_new("check:new", "3", Expiry::Never).unwrap());
+    assert!(client.exists("check:new").unwrap());
+    assert_eq!(client.get_many(&["check:short", "check:none"]).unwrap(), vec![Some(b"2".to_vec()), None]);
+    assert_eq!(client.increment("check:new", -5).unwrap(), -2);
+    assert_eq!(client.keys("check:*").unwrap().len(), 5);
+
+    assert_eq!(client.hash_set("check:hash", &[("a", "1"), ("b", "2")]).unwrap(), 2);
+    assert_eq!(client.hash_get("check:hash", "b").unwrap(), Some(b"2".to_vec()));
+    assert_eq!(client.hash_all("check:hash").unwrap().len(), 2);
+    assert_eq!(client.hash_delete("check:hash", &["a", "z"]).unwrap(), 1);
+    assert_eq!(client.push_back("check:list", &["b", "c"]).unwrap(), 2);
+    assert_eq!(client.push_front("check:list", &["a"]).unwrap(), 3);
+    assert_eq!(client.range("check:list", 0, -1).unwrap(), vec![b"a".to_vec(), b"b".to_vec(), b"c".to_vec()]);
+    assert_eq!(client.pop_front("check:list").unwrap(), Some(b"a".to_vec()));
+    assert_eq!(client.pop_back("check:list").unwrap(), Some(b"c".to_vec()));
+    assert_eq!(client.set_add("check:set", &["x", "y", "x"]).unwrap(), 2);
+    assert!(client.set_has("check:set", "y").unwrap());
+    assert_eq!(client.set_remove("check:set", &["y"]).unwrap(), 1);
+    assert_eq!(client.set_members("check:set").unwrap(), vec![b"x".to_vec()]);
+    assert!(client.rank_add("check:rank", "low", -1.5).unwrap());
+    assert!(client.rank_add("check:rank", "high", 2.0).unwrap());
+    assert_eq!(client.rank_score("check:rank", "low").unwrap(), Some(-1.5));
+    let ranked = client.rank_range("check:rank", 0, -1).unwrap();
+    assert_eq!(ranked, vec![(b"low".to_vec(), -1.5), (b"high".to_vec(), 2.0)]);
+
+    // Redis's own errors leave the connection as it was.
+    match client.increment("check:hash", 1) {
+        Err(error) => assert_eq!(error.code(), Some("WRONGTYPE")),
+        Ok(_) => panic!("it isn't a number"),
+    }
+    assert!(client.is_open());
+    client.ping().unwrap();
+    for name in ["SUBSCRIBE", "monitor", "HELLO", "Quit"] {
+        assert!(matches!(client.command(&Command::new(name).arg("x")), Err(Error::Refused(_))));
+    }
+    assert!(matches!(client.command(&Command::new("client").arg("reply").arg("off")), Err(Error::Refused(_))));
+    client.ping().unwrap();
+}
+
+fn pipelines(options: &Options) {
+    let mut client = Client::connect(options).unwrap();
+    let mut commands = Vec::new();
+    for i in 0..5000 {
+        commands.push(Command::new("SET").arg("check:pipe").arg(i));
+        commands.push(Command::new("GET").arg("check:pipe"));
+    }
+    let replies = client.pipeline(&commands).unwrap();
+    for i in 0..5000 {
+        assert_eq!(replies[2 * i + 1], text(&i.to_string()));
+    }
+    assert_eq!(client.pipeline(&[]).unwrap(), vec![]);
+    let replies = client.pipeline(&[Command::new("NONSENSE"), Command::new("PING")]).unwrap();
+    assert!(matches!(&replies[0], Value::Error(_)));
+    assert_eq!(replies[1], Value::Status("PONG".to_string()));
+}
+
+fn transactions(options: &Options) {
+    let mut client = Client::connect(options).unwrap();
+    let mut other = Client::connect(options).unwrap();
+    client.set("check:sum", "1").unwrap();
+    let double = [Command::new("SET").arg("check:sum").arg("2"), Command::new("INCR").arg("check:sum")];
+
+    client.watch(&["check:sum"]).unwrap();
+    other.set("check:sum", "9").unwrap();
+    assert_eq!(client.transaction(&double).unwrap(), None);
+    assert_eq!(client.get("check:sum").unwrap(), Some(b"9".to_vec()));
+
+    client.watch(&["check:sum"]).unwrap();
+    let results = client.transaction(&double).unwrap().unwrap();
+    assert_eq!(results, vec![Value::Status("OK".to_string()), Value::Integer(3)]);
+    assert!(matches!(client.transaction(&[Command::new("MULTI")]), Err(Error::Refused(_))));
+}
+
+fn messages(options: &Options) {
+    let mut client = Client::connect(options).unwrap();
+    let mut subscriber = Subscriber::connect(options).unwrap();
+    subscriber.subscribe(&["check:a", "check:b"]).unwrap();
+    subscriber.subscribe_matching(&["check:p*"]).unwrap();
+    assert_eq!(subscriber.next_within(SECOND / 20).unwrap(), None);
+    assert_eq!(client.publish("check:b", "one").unwrap(), 1);
+    client.publish("check:pq", "two").unwrap();
+    client.publish("check:other", "lost").unwrap();
+    let first = subscriber.next().unwrap();
+    assert_eq!((first.channel, first.pattern, first.payload), (b"check:b".to_vec(), None, b"one".to_vec()));
+    let second = subscriber.next().unwrap();
+    assert_eq!(second.pattern, Some(b"check:p*".to_vec()));
+    client.publish("check:a", "early").unwrap();
+    subscriber.unsubscribe(&["check:a"]).unwrap();
+    assert_eq!(subscriber.next_within(SECOND).unwrap().unwrap().payload, b"early");
+    client.publish("check:a", "lost").unwrap();
+    assert_eq!(subscriber.next_within(SECOND / 20).unwrap(), None);
+}
+
+fn pools(options: &Options) {
+    let pool = Pool::new(options.clone(), 3);
+    pool.get(SECOND).unwrap().set("check:shared", "0").unwrap();
+    thread::scope(|scope| {
+        for worker in 0..8 {
+            let pool = &pool;
+            scope.spawn(move || {
+                for i in 0..100 {
+                    let own = format!("{worker}:{i}");
+                    let mut client = pool.get(SECOND * 20).unwrap();
+                    let echo = Command::new("SET").arg(format!("check:{worker}")).arg(&own);
+                    client.command(&echo).unwrap();
+                    assert_eq!(client.get(format!("check:{worker}")).unwrap(), Some(own.into_bytes()));
+                    client.increment("check:shared", 1).unwrap();
+                }
+            });
+        }
+    });
+    assert_eq!(pool.get(SECOND).unwrap().get("check:shared").unwrap(), Some(b"800".to_vec()));
+
+    // A connection with something left on it isn't lent again.
+    pool.get(SECOND).unwrap().command(&Command::new("MULTI")).unwrap();
+    for _ in 0..3 {
+        pool.get(SECOND).unwrap().ping().unwrap();
+        assert_eq!(pool.get(SECOND).unwrap().get("check:shared").unwrap(), Some(b"800".to_vec()));
+    }
+
+    let held = [pool.get(SECOND).unwrap(), pool.get(SECOND).unwrap(), pool.get(SECOND).unwrap()];
+    assert!(matches!(pool.get(SECOND / 20), Err(Error::Busy)));
+    drop(held);
+    pool.get(SECOND).unwrap().ping().unwrap();
+}
+
+fn splits(options: &Options) {
+    let mut client = Client::connect(options).unwrap();
+    client.hash_set("check:split", &[("a\r\n", "1"), ("b", "$5\r\n")]).unwrap();
+    client.command(&Command::new("BYTEWISE")).unwrap();
+    let fields = client.hash_all("check:split").unwrap();
+    assert_eq!(fields, vec![(b"a\r\n".to_vec(), b"1".to_vec()), (b"b".to_vec(), b"$5\r\n".to_vec())]);
+    // A push between replies answers nothing.
+    assert_eq!(client.command(&Command::new("NOISY")).unwrap(), Value::Status("OK".to_string()));
+    client.ping().unwrap();
+}
+
+/// After each of these a later command must fail rather than get an earlier one's reply.
+fn failures(options: &Options) {
+    let mut hasty = options.clone();
+    hasty.timeout = Some(SECOND / 10);
+    let mut client = Client::connect(&hasty).unwrap();
+    let late = Command::new("LATE").arg("300").arg("somebody else's secret");
+    let start = Instant::now();
+    assert!(matches!(client.command(&late), Err(Error::Io(_))));
+    assert!(start.elapsed() < SECOND);
+    thread::sleep(SECOND / 2);
+    assert!(!client.is_open());
+    assert!(matches!(client.get("check:shared"), Err(Error::Closed)));
+
+    // The same through a pool, which has to give the next caller another connection.
+    let pool = Pool::new(hasty, 1);
+    pool.get(SECOND).unwrap().set("check:mine", "mine").unwrap();
+    assert!(pool.get(SECOND).unwrap().command(&late).is_err());
+    thread::sleep(SECOND / 2);
+    assert_eq!(pool.get(SECOND).unwrap().get("check:mine").unwrap(), Some(b"mine".to_vec()));
+
+    // One reply too many: the next caller must not see it.
+    pool.get(SECOND).unwrap().command(&Command::new("RAW").arg("+OK\r\n+extra\r\n")).unwrap();
+    assert_eq!(pool.get(SECOND).unwrap().get("check:mine").unwrap(), Some(b"mine".to_vec()));
+
+    let failing = [
+        Command::new("HANGUP"),
+        Command::new("RAW").arg("what?\r\n"),
+        Command::new("RAW").arg("$3\r\nabcd\r\n"),
+        Command::new("RAW").arg(":x\r\n"),
+    ];
+    for command in &failing {
+        let mut client = Client::connect(options).unwrap();
+        assert!(matches!(client.command(command), Err(Error::Io(_) | Error::Protocol(_))));
+        assert!(matches!(client.ping(), Err(Error::Closed)));
+    }
+
+    let mut small = options.clone();
+    small.most_bytes = 100_000;
+    let mut client = Client::connect(&small).unwrap();
+    client.set("check:large", vec![0; 1_000_000]).unwrap();
+    assert!(matches!(client.get("check:large"), Err(Error::Protocol(_))));
+
+    let mut wrong = options.clone();
+    wrong.password = Some("wrong".to_string());
+    match Client::connect(&wrong) {
+        Err(error) => assert_eq!(error.code(), Some("WRONGPASS")),
+        Ok(_) => panic!("the password is wrong"),
+    }
+    wrong.password = Some("p@ss".to_string());
+    Client::connect(&wrong).unwrap();
+}
