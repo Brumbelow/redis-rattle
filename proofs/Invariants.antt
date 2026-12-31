@@ -1,12 +1,15 @@
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
-from Prim.Native.Nat use ℕ
+from Prim.Native.Nat use ℕ, ◌-◌, ◌≤◌
 from Rattle.alloc.crate.declarations use alloc-Global-Value, vec-Vec-Value
-from Rattle.redis.crate.given use encode-encode-given
+from Rattle.redis.crate.given use
+    encode-encode-given, scan-impl-Scanner-scan-given, scan-line_end-given, scan-number-given
+from Rattle.core.specs.Numbers.Decimal use AreDigits, value_after
+from Rattle.redis.specs.Reply use OneLine, Within, most
 from Rattle.redis.specs.Wire use bulks, command
 from RattleOwnership.References use MutValue
-from native.List use length
-from std.List use ◌++◌
+from native.List use drop, length, take
+from std.List use List, ◌++◌
 from std.Path use ◌≡◌
 
 abbrev pub encode-encode {𝓁} : encode-encode-given {𝓁, _}
@@ -17,3 +20,33 @@ encode-encode = record {
 
 abbrev pub encode-decimal-size : MutValue (vec-Vec-Value ℕ alloc-Global-Value) → ℕ → ℕ
 encode-decimal-size _ number = number
+
+abbrev pub scan-number {𝓁} : scan-number-given {𝓁, _}
+scan-number = record {
+  loop-i = λ now.
+      let text = now.args.text.now in
+      (now.i ≤ length text) × (now.count ≤ most) × (AreDigits text → AreDigits (drop now.i text))
+      × (value_after now.count (drop now.i text) ≡ value_after 0 text);
+  loop-i-measure = λ now. length now.args.text - now.i;
+}
+
+abbrev pub scan-line_end {𝓁} : scan-line_end-given {𝓁, _}
+scan-line_end = record {
+  loop-i = λ now. OneLine (take now.args.from now.args.input.now) → OneLine (take now.i now.args.input.now);
+  loop-i-measure = λ now. length now.args.input - now.i;
+}
+
+abbrev pub scan-impl-Scanner-scan {𝓁} : scan-impl-Scanner-scan-given {𝓁, _}
+scan-impl-Scanner-scan = record {
+  loop-self = λ now.
+      let input = now.args.input.now in
+      (now.self.old.pending ≤ most)
+      × ((frame seen tail future : List ℕ)
+        → Within now.args.self.old.start now.args.self.old.searched now.args.self.old.pending frame seen
+        → input ++ future ≡ frame ++ tail
+        → length frame ≤ most
+        → (more : List ℕ)
+        → input ≡ seen ++ more
+        → Within now.self.old.start now.self.old.searched now.self.old.pending frame input);
+  loop-self-measure = λ now. length now.args.input - now.self.start;
+}

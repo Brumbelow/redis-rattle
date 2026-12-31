@@ -1,0 +1,116 @@
+-- Where a value's first line ends, in input that may stop anywhere.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Numbers.Decimal use is_numeral
+from Rattle.core.specs.Numbers.Decimal use AreDigits, of_natural
+from Rattle.redis.specs.Reply use
+    IsSingle, OneLine, Values, bytes, following, is_bytes, is_single, is_values, nothing, single, values
+from native.List use drop, get_or, length, length-append, take
+from std.Bool use true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use refl, subst, sym, ◌≡◌
+
+pub both_lines : (front back : List ℕ) → OneLine front → OneLine back → OneLine (front ++ back)
+both_lines [] _ _ it = it
+both_lines (_ ∷ front) back it more = (it.0, both_lines front back it.1 more)
+
+digits_line : (text : List ℕ) → AreDigits text → OneLine text
+digits_line [] _ = tt
+digits_line (_ ∷ rest) digits = (grind only digits.0, digits_line rest digits.1)
+
+pub number_line : (n : ℕ) → OneLine (of_natural n)
+number_line n = digits_line (of_natural n) (is_numeral n).1
+
+-- The first line feed of the input is the first one of the frame.
+pub first_line : (front more input future : List ℕ) (i : ℕ)
+    → OneLine front
+    → input ++ future ≡ front ++ 10 ∷ more
+    → i < length input
+    → get_or input i 0 ≡ 10
+    → OneLine (take i input)
+    → (take i input ≡ front) × (drop (suc i) input ++ future ≡ more)
+first_line _ _ [] _ _ _ _ inside _ _ = absurd omega
+first_line [] _ (_ ∷ _) _ zero _ same _ _ _ = (refl, cc only same)
+first_line [] _ (_ ∷ _) _ (suc _) _ same _ _ before = absurd (before.0 (cc only same))
+first_line (_ ∷ _) _ (_ ∷ _) _ zero line same _ found _ = absurd (line.0 (cc only (same, found)))
+first_line (_ ∷ front) more (_ ∷ input) future (suc i) line same inside found before =
+    let later = first_line front more input future i line.1 (cc only same) omega found before.1 in
+    (cc only (same, later.0), later.1)
+
+-- Input with no line feed stops before the frame's first one.
+pub no_line : (front more input future : List ℕ)
+    → input ++ future ≡ front ++ 10 ∷ more → OneLine input → length input ≤ length front
+no_line _ _ [] _ _ _ = omega
+no_line [] _ (_ ∷ _) _ same line = absurd (line.0 (cc only same))
+no_line (_ ∷ front) more (_ ∷ input) future same line =
+    omega only (no_line front more input future (cc only same) line.1)
+
+pub last_byte : (line input : List ℕ) (byte i : ℕ)
+    → take i input ≡ line ++ [ byte ]
+    → i ≤ length input
+    → (i ≡ length line + 1) × (take (length line) input ≡ line) × (get_or input (length line) 0 ≡ byte)
+last_byte [] _ _ zero same _ = absurd (cc only same)
+last_byte (_ ∷ _) _ _ zero same _ = absurd (cc only same)
+last_byte _ [] _ (suc _) _ inside = absurd omega
+last_byte [] (_ ∷ _) _ (suc zero) same _ = (refl, refl, cc only same)
+last_byte [] (_ ∷ []) _ (suc (suc _)) _ inside = absurd omega
+last_byte [] (_ ∷ _ ∷ _) _ (suc (suc _)) same _ = absurd (cc only same)
+last_byte (_ ∷ line) (_ ∷ input) byte (suc i) same inside =
+    let later = last_byte line input byte i (cc only same) omega in
+    (omega only later.0, cc only (same, later.1), later.2)
+
+-- ---- What a value starts with
+
+abbrev pub Starts : (n : ℕ) (line more : List ℕ) → Type 0
+Starts n line more =
+    (IsSingle line × Values n more)
+    ⊎ (((kind : ℕ) × (content after : List ℕ) × (is_bytes kind ≡ true)
+        × (line ≡ kind ∷ of_natural (length content)) × (more ≡ content ++ 13 ∷ 10 ∷ after) × Values n after)
+      ⊎ ((kind count : ℕ) × (is_values kind ≡ true) × (line ≡ kind ∷ of_natural count)
+        × Values (following kind count + n) more))
+
+abbrev pub Opened : (n : ℕ) (rest : List ℕ) → Type 0
+Opened n rest = (line more : List ℕ) × OneLine line × (rest ≡ line ++ 13 ∷ 10 ∷ more) × Starts n line more
+
+single_line : (line : List ℕ) → IsSingle line → OneLine line
+single_line _ (inl (kind, text, is, known, one)) = subst OneLine (sym is) (grind only known, one)
+single_line _ (inr (inl is)) = subst OneLine (sym is) (grind, (grind, (grind, tt)))
+single_line _ (inr (inr is)) = subst OneLine (sym is) (grind, (grind, (grind, tt)))
+
+pub opened : {n : ℕ} {rest : List ℕ} → Values (suc n) rest → Opened n rest
+opened (single n line rest known later) = (line, rest, single_line line known, refl, inl (known, later))
+opened (bytes n kind content rest known later) =
+    (kind ∷ of_natural (length content), content ++ 13 ∷ 10 ∷ rest, (grind only known, number_line (length content)),
+      refl, inr (inl (kind, content, rest, known, refl, refl, later)))
+opened (values n kind count rest known later) =
+    (kind ∷ of_natural count, rest, (grind only known, number_line count), refl,
+      inr (inr (kind, count, known, refl, later)))
+
+pub many : {n : ℕ} {rest : List ℕ} → Values n rest → n ≤ length rest
+many nothing = omega
+many (single n line rest _ later) = grind only (many later, length-append)
+many (bytes n kind content rest _ later) = grind only (many later, length-append)
+many (values n kind count rest _ later) = grind only (many later, length-append)
+
+pub more_searched : (searched : ℕ) (seen more : List ℕ)
+    → searched ≤ length seen → OneLine (take searched seen) → OneLine (take searched (seen ++ more))
+more_searched zero _ _ _ _ = tt
+more_searched (suc _) [] _ inside _ = absurd omega
+more_searched (suc searched) (_ ∷ seen) more inside line = (line.0, more_searched searched seen more omega line.1)
+
+-- ---- Counted bytes
+
+-- Where the input holds all of the content and its CR LF.
+pub whole_content : (content after input future : List ℕ)
+    → input ++ future ≡ content ++ 13 ∷ 10 ∷ after
+    → suc (suc (length content)) ≤ length input
+    → (get_or input (length content) 0 ≡ 13) × (get_or input (suc (length content)) 0 ≡ 10)
+      × (take (suc (suc (length content))) input ≡ content ++ [ 13, 10 ])
+whole_content [] _ [] _ _ inside = absurd omega
+whole_content [] _ (_ ∷ []) _ _ inside = absurd omega
+whole_content [] _ (_ ∷ _ ∷ _) _ same _ = (cc only same, cc only same, cc only same)
+whole_content (_ ∷ _) _ [] _ _ inside = absurd omega
+whole_content (_ ∷ content) after (_ ∷ input) future same inside =
+    let later = whole_content content after input future (cc only same) omega in
+    (later.0, later.1, cc only (same, later.2))

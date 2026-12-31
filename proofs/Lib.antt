@@ -6,6 +6,10 @@ from Rattle.core.specs.Lemmas.Numbers.Decimal use last_digit
 from Rattle.redis.crate.needs use encode-decimal-returns-goal
 from std.List use append-nil, append_assoc
 
+mod Frames
+pub mod Scan
+pub from Scan use *
+
 pub ruleset default_tactic = (auto, append-nil, append_assoc)
 
 pub encode-decimal-returns {𝓁} : encode-decimal-returns-goal {𝓁}

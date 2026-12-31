@@ -1,0 +1,440 @@
+-- The scanner's own goals.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Scan ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Numbers.Decimal use is_numeral, value_grows
+from Rattle.core.specs.Lemmas.Unsafe.Elements use drop_next
+from Rattle.core.specs.Numbers.Decimal use AreDigits, of_natural, value_after
+from Rattle.redis.crate.needs use
+    scan-impl-Scanner-scan-loop-self-init-goal, scan-impl-Scanner-scan-loop-self-preserved-goal,
+    scan-impl-Scanner-scan-returns-goal, scan-impl-Scanner-scan-returns-in-Invalid-goal,
+    scan-impl-Scanner-scan-returns-in-More-goal, scan-impl-Scanner-scan-returns-then-more-pending-goal,
+    scan-counted-returns-goal, scan-counted-returns-then-input-ne10-goal,
+    scan-header-returns-then-line-eq49-clause-bytes-goal, scan-header-returns-then-line-eq49-clause-values-goal,
+    scan-line_end-loop-i-preserved-goal, scan-line_end-returns-clause-missing-goal,
+    scan-line_end-returns-then-input-eq10-clause-found-goal, scan-number-loop-i-preserved-goal,
+    scan-number-returns-goal, scan-number-returns-then-byte-gt57-goal,
+    scan-number-returns-then-count-gt1099511627776-goal,
+    scan-step-returns-in-Bytes-goal, scan-step-returns-in-Invalid-goal, scan-step-returns-in-None-goal,
+    scan-step-returns-in-Single-goal, scan-step-returns-in-Values-goal,
+    scan-step-returns-then-input-ne13-goal
+from Rattle.redis.specs.Reply use
+    IsSingle, OneLine, Stepped, Values, Within, following, is_bytes, is_values, most, nothing
+from Rattle.redis.types use scan-Header, scan-Step
+from native.List use
+    drop, drop_left, drop_of_length-le, get_elem?, get_elem?-eq-get_or, get_or, get_or-drop, length, length-append,
+    length-drop, length-take_of_le, take, take-add, take-append-drop, take-suc, take_of_length-le
+from std.List use List, [], append_assoc, append_cancel_left, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use none, some
+from std.Bool use true
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+use Rattle.redis.crate.proofs.Frames as Frames
+
+-- ---- Numbers
+
+numeral : (text : List ℕ) (count : ℕ) → text ≡ of_natural count → AreDigits text × (value_after 0 text ≡ count)
+numeral text count is =
+    (subst AreDigits (sym is) (is_numeral count).1, ap (value_after 0) is ∙ (is_numeral count).2)
+
+pub scan-number-returns-then-byte-gt57 {𝓁} : scan-number-returns-then-byte-gt57-goal {𝓁}
+scan-number-returns-then-byte-gt57 known count is _ =
+    let text = known.args.text.now in
+    let next = drop_next text known.loop-i.i known.element-text.is in
+    let digits = subst AreDigits next (known.loop-i.invariant.2 (numeral text count is).0) in
+    absurd (grind only (digits.0, known.after-if-byte-lt48-2.branch))
+
+pub scan-number-returns-then-count-gt1099511627776 {𝓁} : scan-number-returns-then-count-gt1099511627776-goal {𝓁}
+scan-number-returns-then-count-gt1099511627776 known count is small =
+    let text = known.args.text.now in
+    let next = drop_next text known.loop-i.i known.element-text.is in
+    let value = ap (value_after known.loop-i.count) (sym next) ∙ known.loop-i.invariant.3 ∙ (numeral text count is).1 in
+    let grows = value_grows (known.loop-i.count * 10 + (known.element-text.value - 48))
+          (drop (known.loop-i.i + 1) text) in
+    absurd (grind only (value, grows, small, known.count.is, known.if-count-gt1099511627776.is))
+
+pub scan-number-loop-i-preserved {𝓁} : scan-number-loop-i-preserved-goal {𝓁}
+scan-number-loop-i-preserved known =
+    let next = drop_next known.args.text.now known.loop-i.i known.element-text.is in
+    grind (next, known.loop-i.invariant)
+
+pub scan-number-returns {𝓁} : scan-number-returns-goal {𝓁}
+scan-number-returns known count is _ =
+    let text = known.args.text.now in
+    let ended = drop_of_length-le text {i = known.loop-i.i} (grind_qf known.loop-i-test.is) in
+    grind (ended, (numeral text count is).1, known.loop-i.invariant.3)
+
+-- ---- Line ends
+
+one_more : (front : List ℕ) (byte : ℕ) → OneLine front → byte ≢ 10 → OneLine (front ++ [ byte ])
+one_more front byte line other = Frames.both_lines front [ byte ] line (other, tt)
+
+pub scan-line_end-returns-then-input-eq10-clause-found {𝓁} : scan-line_end-returns-then-input-eq10-clause-found-goal {𝓁}
+scan-line_end-returns-then-input-eq10-clause-found known =
+    grind (known.loop-i.invariant, get_elem?-eq-get_or)
+
+pub scan-line_end-loop-i-preserved {𝓁} : scan-line_end-loop-i-preserved-goal {𝓁}
+scan-line_end-loop-i-preserved known before =
+    let input = known.args.input.now in
+    let i = known.loop-i.i in
+    let is = get_elem?-eq-get_or input 0 {n = i} (grind_qf known.loop-i-test.is) in
+    subst (λ n. OneLine (take n input)) {x = suc i} (grind_qf known.i.is)
+      (subst OneLine (sym (take-suc input i 0 (grind_qf known.loop-i-test.is)))
+        (one_more (take i input) (get_or input i 0) (known.loop-i.invariant before)
+          (grind only (is, known.element-input.is, known.if-input-eq10.is))))
+
+pub scan-line_end-returns-clause-missing {𝓁} : scan-line_end-returns-clause-missing-goal {𝓁}
+scan-line_end-returns-clause-missing known _ before =
+    let input = known.args.input.now in
+    subst OneLine (take_of_length-le input {i = known.loop-i.i} (grind_qf known.loop-i-test.is))
+      (known.loop-i.invariant before)
+
+-- ---- First lines
+
+-- No count starts with a minus.
+second_digit : (kind : ℕ) (text line : List ℕ) (byte : ℕ)
+    → line ≡ kind ∷ text → AreDigits text → get_elem? line 1 ≡ some byte → 48 ≤ byte
+second_digit kind [] line byte is _ found = absurd (cc only (ap (λ it. get_elem? it 1) is, found))
+second_digit kind (_ ∷ _) line byte is digits found =
+    grind only (ap (λ it. get_elem? it 1) is, found, digits.0)
+
+no_minus : (line : List ℕ) (kind count : ℕ) → line ≡ kind ∷ of_natural count → get_elem? line 1 ≡ some 45 → ⊥
+no_minus line kind count is found =
+    absurd (omega only (second_digit kind (of_natural count) line 45 is (is_numeral count).1 found))
+
+pub scan-header-returns-then-line-eq49-clause-bytes {𝓁} : scan-header-returns-then-line-eq49-clause-bytes-goal {𝓁}
+scan-header-returns-then-line-eq49-clause-bytes known kind count is _ _ =
+    absurd (no_minus known.args.line.now kind count is (known.element-line-2.is ∙ ap some known.if-line-eq45.is))
+
+pub scan-header-returns-then-line-eq49-clause-values {𝓁} : scan-header-returns-then-line-eq49-clause-values-goal {𝓁}
+scan-header-returns-then-line-eq49-clause-values known kind count is _ _ =
+    absurd (no_minus known.args.line.now kind count is (known.element-line-2.is ∙ ap some known.if-line-eq45.is))
+
+-- ---- Counted bytes
+
+placed : (content after input future : List ℕ) (end count : ℕ)
+    → drop (suc end) input ++ future ≡ content ++ 13 ∷ 10 ∷ after
+    → count ≡ length content
+    → count + 3 ≤ length input - end
+    → (get_elem? input (end + 1 + count) ≡ some 13) × (get_elem? input (end + 1 + count + 1) ≡ some 10)
+      × (take (end + count + 3) input ≡ take (suc end) input ++ (content ++ [ 13, 10 ]))
+placed content after input future end count same is inside =
+    let size = length content in
+    let whole = Frames.whole_content content after (drop (suc end) input) future same
+          (omega only (inside, is, length-drop (suc end) input)) in
+    let first : end + 1 + count ≡ suc end + size = omega only is in
+    let second : end + 1 + count + 1 ≡ suc end + suc size = omega only is in
+    let last : end + count + 3 ≡ suc end + suc (suc size) = omega only is in
+    (get_elem?-eq-get_or input 0 (omega only inside)
+        ∙ ap some (ap (λ n. get_or input n 0) first ∙ sym (get_or-drop (suc end) input size 0) ∙ whole.0),
+      get_elem?-eq-get_or input 0 (omega only inside)
+        ∙ ap some (ap (λ n. get_or input n 0) second ∙ sym (get_or-drop (suc end) input (suc size) 0) ∙ whole.1),
+      ap (λ n. take n input) last ∙ take-add (suc end) (suc (suc size)) input ∙ ap (take (suc end) input ++◌) whole.2)
+
+pub scan-counted-returns-then-input-ne10 {𝓁} : scan-counted-returns-then-input-ne10-goal {𝓁}
+scan-counted-returns-then-input-ne10 known content after future same is =
+    let it = placed content after known.args.input.now future known.args.end known.args.count same is
+          (grind_qf (known.if-len-count.is, known.len.ensures.value)) in
+    absurd (grind only (it.0, it.1, known.after.is, known.element-input.is, known.after-if-input-ne13-2.branch))
+
+pub scan-counted-returns {𝓁} : scan-counted-returns-goal {𝓁}
+scan-counted-returns known content after future same is =
+    let it = placed content after known.args.input.now future known.args.end known.args.count same is
+          (grind_qf (known.if-len-count.is, known.len.ensures.value)) in
+    inl (ap (λ n. scan-Step.Read n 0) (omega only known.after.is), it.2)
+
+-- ---- One step
+
+-- The frame's first line, where the input has its line feed at `i`.
+abbrev FirstLine : (n : ℕ) (rest tail input future : List ℕ) (i : ℕ) → Type 0
+FirstLine n rest tail input future i =
+    (line more : List ℕ) × (i ≡ length line + 1) × (take (length line) input ≡ line)
+    × (get_or input (length line) 0 ≡ 13) × (take (suc i) input ≡ line ++ [ 13, 10 ])
+    × (drop (suc i) input ++ future ≡ more ++ tail) × (rest ≡ line ++ 13 ∷ 10 ∷ more) × Frames.Starts n line more
+
+split : (line more tail : List ℕ) → (line ++ 13 ∷ 10 ∷ more) ++ tail ≡ (line ++ [ 13 ]) ++ 10 ∷ (more ++ tail)
+split line more tail = append_assoc line (13 ∷ 10 ∷ more) tail ∙ sym (append_assoc line [ 13 ] (10 ∷ (more ++ tail)))
+
+mod _ {n : ℕ} {rest tail input future : List ℕ} (value : Values (suc n) rest)
+    (same : input ++ future ≡ rest ++ tail) where
+  first : {i : ℕ} → i < length input → get_or input i 0 ≡ 10 → OneLine (take i input)
+      → FirstLine n rest tail input future i
+  first {i} inside found before =
+      let it = Frames.opened value in
+      let line = it.0 in
+      let more = it.1 in
+      let found_at = Frames.first_line (line ++ [ 13 ]) (more ++ tail) input future i
+            (one_more line 13 it.2 grind) (same ∙ ap (◌++ tail) it.3 ∙ split line more tail) inside found before in
+      let last = Frames.last_byte line input 13 i found_at.0 omega in
+      (line, more, last.0, last.1, last.2,
+        take-suc input i 0 inside ∙ ap (◌++ [ get_or input i 0 ]) found_at.0 ∙ ap (λ b. (line ++ [ 13 ]) ++ [ b ]) found
+          ∙ append_assoc line [ 13 ] [ 10 ],
+        found_at.1, it.3, it.4)
+
+  unfinished : OneLine input → length input < length rest
+  unfinished none_yet =
+      let it = Frames.opened value in
+      let short = Frames.no_line (it.0 ++ [ 13 ]) (it.1 ++ tail) input future
+            (same ∙ ap (◌++ tail) it.3 ∙ split it.0 it.1 tail) none_yet in
+      omega only (short, length-append it.0 [ 13 ], ap length it.3, length-append it.0 (13 ∷ 10 ∷ it.1))
+
+abbrev Says : List ℕ → scan-Header → Type 0
+Says line header =
+    (IsSingle line → header ≡ scan-Header.Single)
+    × ((kind count : ℕ) → line ≡ kind ∷ of_natural count → count ≤ most → is_bytes kind ≡ true
+      → header ≡ scan-Header.Bytes count)
+    × ((kind count : ℕ) → line ≡ kind ∷ of_natural count → count ≤ most → is_values kind ≡ true
+      → header ≡ scan-Header.Values (following kind count))
+
+abbrev Follows : (n : ℕ) (rest tail input future : List ℕ) (i : ℕ) → scan-Header → Type 0
+Follows n rest _ input _ i scan-Header.Single = Stepped n rest input (scan-Step.Read (i + 1) 0)
+Follows n rest _ input _ i (scan-Header.Values more) = Stepped n rest input (scan-Step.Read (i + 1) more)
+Follows n rest tail input future i (scan-Header.Bytes count) =
+    (content after : List ℕ) × (count ≡ length content) × Values n after
+    × (rest ≡ take (suc i) input ++ (content ++ 13 ∷ 10 ∷ after))
+    × (drop (suc i) input ++ future ≡ content ++ 13 ∷ 10 ∷ (after ++ tail))
+Follows _ _ _ _ _ _ scan-Header.Invalid = ⊥
+
+follows : {n : ℕ} {rest tail input future : List ℕ} {i : ℕ} (header : scan-Header)
+    → length rest ≤ most
+    → (it : FirstLine n rest tail input future i)
+    → Says it.0 header
+    → Follows n rest tail input future i header
+follows {n} {rest} {tail} {input} {future} {i} header small it says = go it.8
+  where
+    line : List ℕ
+    line = it.0
+
+    more : List ℕ
+    more = it.1
+
+    whole : rest ≡ take (suc i) input ++ more
+    whole = it.7 ∙ sym (append_assoc line [ 13, 10 ] more) ∙ ap (◌++ more) (sym it.5)
+
+    room : length more ≤ most
+    room = omega only (small, ap length it.7, length-append line (13 ∷ 10 ∷ more))
+
+    step_on : (count : ℕ) → Values (count + n) more → Stepped n rest input (scan-Step.Read (i + 1) count)
+    step_on count later = (more, whole ∙ ap (λ k. take k input ++ more) {x = suc i} omega, later)
+
+    go : Frames.Starts n line more → Follows n rest tail input future i header
+    go (inl (is, later)) =
+        subst (Follows n rest tail input future i) (sym (says.0 is))
+          (step_on 0 (subst (λ k. Values k more) omega later))
+    go (inr (inl (kind, content, after, known, is, held, later))) =
+        let fits : length content ≤ most = omega only (room, ap length held, length-append content (13 ∷ 10 ∷ after)) in
+        subst (Follows n rest tail input future i) (sym (says.1 kind (length content) is fits known))
+          (content, after, refl, later, whole ∙ ap (take (suc i) input ++◌) held,
+            it.6 ∙ ap (◌++ tail) held ∙ append_assoc content (13 ∷ 10 ∷ after) tail)
+    go (inr (inr (kind, count, known, is, later))) =
+        let few : count ≤ following kind count = grind in
+        let fits : count ≤ most = omega only (room, Frames.many later, few) in
+        subst (Follows n rest tail input future i) (sym (says.2 kind count is fits known))
+          (step_on (following kind count) later)
+
+pub scan-step-returns-in-None {𝓁} : scan-step-returns-in-None-goal {𝓁}
+scan-step-returns-in-None known n rest tail future value same _ before =
+    let input = known.args.input.now in
+    let none_yet = known.line_end.ensures.missing known.in-None.is before in
+    let size = known.len.ensures.value in
+    (grind only (unfinished value same none_yet, size), grind only size,
+      subst OneLine (sym (take_of_length-le input {i = known.len.result} (grind only size))) none_yet)
+
+-- What the step's own code finds before it looks at the line.
+found_line : {n : ℕ} {rest tail input future : List ℕ} {i searched : ℕ}
+    → Values (suc n) rest → input ++ future ≡ rest ++ tail
+    → (i < length input) × (get_or input i 0 ≡ 10) × (OneLine (take searched input) → OneLine (take i input))
+    → OneLine (take searched input)
+    → FirstLine n rest tail input future i
+found_line value same found before = first value same found.0 found.1 (found.2 before)
+
+line_is : {n : ℕ} {rest tail input future line : List ℕ} {i : ℕ}
+    → (it : FirstLine n rest tail input future i) → line ≡ take (i - 1) input → line ≡ it.0
+line_is {input} it is = is ∙ ap (λ k. take k input) (omega only it.2) ∙ it.3
+
+pub scan-step-returns-then-input-ne13 {𝓁} : scan-step-returns-then-input-ne13-goal {𝓁}
+scan-step-returns-then-input-ne13 known n rest tail future value same _ before =
+    let input = known.args.input.now in
+    let i = known.in-Some.field-0 in
+    let it = found_line value same (known.line_end.ensures.found i known.in-Some.is) before in
+    let at : i - 1 ≡ length it.0 = omega only it.2 in
+    let byte = get_elem?-eq-get_or input 0 {n = i - 1}
+          (omega only (known.line_end.ensures.found i known.in-Some.is).0) in
+    absurd (grind only (it.2, it.4, byte, ap (λ k. get_or input k 0) at, known.after-if-end-lt1-2.branch))
+
+at_line : {n : ℕ} {rest tail input future part : List ℕ} {i searched : ℕ} {header : scan-Header}
+    → Values (suc n) rest → input ++ future ≡ rest ++ tail → length rest ≤ most
+    → (i < length input) × (get_or input i 0 ≡ 10) × (OneLine (take searched input) → OneLine (take i input))
+    → OneLine (take searched input)
+    → part ≡ take (i - 1) input → Says part header
+    → Follows n rest tail input future i header
+at_line {header} value same small found before is says =
+    let it = found_line value same found before in
+    follows header small it (subst (λ line. Says line header) (line_is it is) says)
+
+pub scan-step-returns-in-Single {𝓁} : scan-step-returns-in-Single-goal {𝓁}
+scan-step-returns-in-Single known n rest tail future value same small before =
+    let i = known.in-Some.field-0 in
+    let says = known.header.ensures in
+    subst (Follows n rest tail known.args.input.now future i) known.in-Single.is
+      (at_line value same small (known.line_end.ensures.found i known.in-Some.is) before known.index.ensures.value
+        (says.single, says.bytes, says.values))
+
+pub scan-step-returns-in-Values {𝓁} : scan-step-returns-in-Values-goal {𝓁}
+scan-step-returns-in-Values known n rest tail future value same small before =
+    let i = known.in-Some.field-0 in
+    let says = known.header.ensures in
+    subst (Follows n rest tail known.args.input.now future i) known.in-Values.is
+      (at_line value same small (known.line_end.ensures.found i known.in-Some.is) before known.index.ensures.value
+        (says.single, says.bytes, says.values))
+
+pub scan-step-returns-in-Invalid {𝓁} : scan-step-returns-in-Invalid-goal {𝓁}
+scan-step-returns-in-Invalid known n rest tail future value same small before =
+    let i = known.in-Some.field-0 in
+    let says = known.header.ensures in
+    subst (Follows n rest tail known.args.input.now future i) known.in-Invalid.is
+      (at_line value same small (known.line_end.ensures.found i known.in-Some.is) before known.index.ensures.value
+        (says.single, says.bytes, says.values))
+
+counted_on : {n i count : ℕ} {rest input content after : List ℕ} {step : scan-Step}
+    → count ≡ length content → Values n after
+    → rest ≡ take (suc i) input ++ (content ++ 13 ∷ 10 ∷ after)
+    → i < length input → OneLine (take i input)
+    → ((step ≡ scan-Step.Read (i + count + 3) 0)
+        × (take (i + count + 3) input ≡ take (suc i) input ++ (content ++ [ 13, 10 ])))
+      ⊎ ((step ≡ scan-Step.More i) × (length input < i + count + 3))
+    → Stepped n rest input step
+counted_on {n} {i} {rest} {input} {content} {after} _ later whole _ _ (inl (is, took)) =
+    subst (Stepped n rest input) (sym is)
+      (after,
+        whole ∙ ap (take (suc i) input ++◌) (sym (append_assoc content [ 13, 10 ] after))
+          ∙ sym (append_assoc (take (suc i) input) (content ++ [ 13, 10 ]) after) ∙ ap (◌++ after) (sym took),
+        subst (λ k. Values k after) omega later)
+counted_on {n} {i} {rest} {input} {content} {after} size _ whole inside before (inr (is, short)) =
+    let long : length rest ≡ suc i + (length content + suc (suc (length after))) =
+          ap length whole ∙ length-append (take (suc i) input) (content ++ 13 ∷ 10 ∷ after)
+            ∙ ap (◌+ length (content ++ 13 ∷ 10 ∷ after)) (length-take_of_le (suc i) input omega)
+            ∙ ap (suc i +◌) (length-append content (13 ∷ 10 ∷ after)) in
+    subst (Stepped n rest input) (sym is) (omega only (long, short, size), omega only inside, before)
+
+pub scan-step-returns-in-Bytes {𝓁} : scan-step-returns-in-Bytes-goal {𝓁}
+scan-step-returns-in-Bytes known n rest tail future value same small before =
+    let i = known.in-Some.field-0 in
+    let says = known.header.ensures in
+    let found = known.line_end.ensures.found i known.in-Some.is in
+    let it = subst (Follows n rest tail known.args.input.now future i) known.in-Bytes.is
+          (at_line value same small found before known.index.ensures.value (says.single, says.bytes, says.values)) in
+    counted_on {content = it.0} {after = it.1} it.2 it.3 it.4 found.0 (found.2 before)
+      (known.counted.ensures.value it.0 (it.1 ++ tail) future it.5 it.2)
+
+-- ---- Whole replies
+
+none_left : {rest : List ℕ} → Values 0 rest → rest ≡ []
+none_left nothing = refl
+
+mod _ {start searched pending : ℕ} {frame input : List ℕ} (it : Within start searched pending frame input) where
+  behind : {part : List ℕ} → part ≡ drop start input → part ≡ it.5
+  behind is =
+      is ∙ ap (drop start) it.6 ∙ ap (λ n. drop n (it.0 ++ it.5)) (sym it.3) ∙ drop_left it.0 it.5
+
+  -- What one step finds, from where the scanner is.
+  stepped : {tail future part : List ℕ} {step : scan-Step}
+      → input ++ future ≡ frame ++ tail → length frame ≤ most → 0 < pending → part ≡ drop start input
+      → ((n : ℕ) (rest tail future : List ℕ) → Values (suc n) rest → part ++ future ≡ rest ++ tail → length rest ≤ most
+        → OneLine (take searched part) → Stepped n rest part step)
+      → Stepped (pending - 1) it.1 it.5 step
+  stepped {tail} {future} {step} same small left is finds =
+      let front = it.0 in
+      let rest = it.1 in
+      let ahead = it.5 in
+      let here = behind is in
+      let on = append_cancel_left front (ahead ++ future) (rest ++ tail)
+            (sym (append_assoc front ahead future) ∙ ap (◌++ future) (sym it.6) ∙ same ∙ ap (◌++ tail) it.2
+              ∙ append_assoc front rest tail) in
+      subst (λ l. Stepped (pending - 1) rest l step) here
+        (finds (pending - 1) rest tail future (subst (λ n. Values n rest) omega it.4) (ap (◌++ future) here ∙ on)
+          (omega only (small, ap length it.2, length-append front rest))
+          (subst (λ l. OneLine (take searched l)) (sym here) it.8))
+
+  read_on : {size more : ℕ} → size ≤ length it.5 → Stepped (pending - 1) it.1 it.5 (scan-Step.Read size more)
+      → Within (start + size) 0 (pending - 1 + more) frame input
+  read_on {size} inside next =
+      let front = it.0 in
+      let ahead = it.5 in
+      (front ++ take size ahead, next.0,
+        it.2 ∙ ap (front ++◌) next.1 ∙ sym (append_assoc front (take size ahead) next.0),
+        length-append front (take size ahead) ∙ ap (length front +◌) (length-take_of_le size ahead inside)
+          ∙ ap (◌+ size) it.3,
+        subst (λ n. Values n next.0) omega next.2, drop size ahead,
+        it.6 ∙ ap (front ++◌) (sym (take-append-drop size ahead))
+          ∙ sym (append_assoc front (take size ahead) (drop size ahead)),
+        omega, tt)
+
+  few : {size more : ℕ} → length frame ≤ most → Stepped (pending - 1) it.1 it.5 (scan-Step.Read size more)
+      → more + (pending - 1) ≤ most
+  few {size} small next =
+      omega only (Frames.many next.2, small, ap length it.2, length-append it.0 it.1, ap length next.1,
+        length-append (take size it.5) next.0)
+
+  stopped : {place : ℕ} → Stepped (pending - 1) it.1 it.5 (scan-Step.More place)
+      → (length input < length frame) × Within start place pending frame input
+  stopped next =
+      (omega only (next.0, ap length it.2, length-append it.0 it.1, ap length it.6, length-append it.0 it.5),
+        (it.0, it.1, it.2, it.3, it.4, it.5, it.6, next.1, next.2))
+
+  finished : pending ≤ 0 → start ≡ length frame
+  finished last =
+      let done : pending ≡ 0 = omega only last in
+      let nothing_left = none_left (subst (λ n. Values n it.1) done it.4) in
+      omega only (it.3, ap length it.2, length-append it.0 it.1, ap length nothing_left)
+
+grown : {start searched pending : ℕ} {frame seen : List ℕ} (more input : List ℕ)
+    → Within start searched pending frame seen → input ≡ seen ++ more → Within start searched pending frame input
+grown {searched} more input it is =
+    (it.0, it.1, it.2, it.3, it.4, it.5 ++ more, is ∙ ap (◌++ more) it.6 ∙ append_assoc it.0 it.5 more,
+      omega only (it.7, length-append it.5 more), Frames.more_searched searched it.5 more it.7 it.8)
+
+pub scan-impl-Scanner-scan-loop-self-init {𝓁} : scan-impl-Scanner-scan-loop-self-init-goal {𝓁}
+scan-impl-Scanner-scan-loop-self-init known =
+    (grind_qf known, λ frame seen tail future it same small more is. grown more known.args.input.now it is)
+
+pub scan-impl-Scanner-scan-loop-self-preserved {𝓁} : scan-impl-Scanner-scan-loop-self-preserved-goal {𝓁}
+scan-impl-Scanner-scan-loop-self-preserved known =
+    let input = known.args.input.now in
+    let size = known.in-Read.field-0 in
+    let count = known.in-Read.field-1 in
+    let part = known.index.result.now in
+    let inside : size ≤ length part = (known.step.ensures.reads size count known.in-Read.is).1 in
+    (omega only (known.if-more-pending.is, known.loop-self.invariant.0, known.loop-self-test.is),
+      λ frame seen tail future before same small more is.
+        let it = known.loop-self.invariant.1 frame seen tail future before same small more is in
+        let next = stepped it same small known.loop-self-test.is known.index.ensures.value known.step.ensures.value in
+        read_on it (subst (λ l. size ≤ length l) (behind it known.index.ensures.value) inside)
+          (subst (Stepped (known.loop-self.self-pending - 1) it.1 it.5) known.in-Read.is next))
+
+pub scan-impl-Scanner-scan-returns-then-more-pending {𝓁} : scan-impl-Scanner-scan-returns-then-more-pending-goal {𝓁}
+scan-impl-Scanner-scan-returns-then-more-pending known frame seen tail future before same small more is =
+    let it = known.loop-self.invariant.1 frame seen tail future before same small more is in
+    let next = stepped it same small known.loop-self-test.is known.index.ensures.value known.step.ensures.value in
+    let room = few it small (subst (Stepped (known.loop-self.self-pending - 1) it.1 it.5) known.in-Read.is next) in
+    absurd (omega only (room, known.if-more-pending.is))
+
+pub scan-impl-Scanner-scan-returns-in-More {𝓁} : scan-impl-Scanner-scan-returns-in-More-goal {𝓁}
+scan-impl-Scanner-scan-returns-in-More known frame seen tail future before same small more is =
+    let input = known.args.input.now in
+    let it = known.loop-self.invariant.1 frame seen tail future before same small more is in
+    let next = stepped it same small known.loop-self-test.is known.index.ensures.value known.step.ensures.value in
+    let stop = stopped it (subst (Stepped (known.loop-self.self-pending - 1) it.1 it.5) known.in-More.is next) in
+    (stop.0, subst (λ self. Within self.start self.searched self.pending frame input) (sym known.end-self) stop.1)
+
+pub scan-impl-Scanner-scan-returns-in-Invalid {𝓁} : scan-impl-Scanner-scan-returns-in-Invalid-goal {𝓁}
+scan-impl-Scanner-scan-returns-in-Invalid known frame seen tail future before same small more is =
+    let it = known.loop-self.invariant.1 frame seen tail future before same small more is in
+    let next = stepped it same small known.loop-self-test.is known.index.ensures.value known.step.ensures.value in
+    subst (Stepped (known.loop-self.self-pending - 1) it.1 it.5) known.in-Invalid.is next
+
+pub scan-impl-Scanner-scan-returns {𝓁} : scan-impl-Scanner-scan-returns-goal {𝓁}
+scan-impl-Scanner-scan-returns known frame seen tail future before same small more is =
+    finished (known.loop-self.invariant.1 frame seen tail future before same small more is) known.loop-self-test.is
