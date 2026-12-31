@@ -2,6 +2,8 @@
 
 #![dialect(Rust)]
 
+use std::time::Duration;
+
 /// Something that Redis can be given as an argument.
 pub trait Argument {
     fn to_argument(&self) -> Vec<u8>;
@@ -47,12 +49,17 @@ macro_rules! numbers {
     )*};
 }
 
-numbers!(i32 i64 u32 u64 usize f64);
+numbers!(i8 i16 i32 i64 isize u8 u16 u32 u64 usize f32 f64);
 
 impl<T: Argument> Argument for &T {
     fn to_argument(&self) -> Vec<u8> {
         (**self).to_argument()
     }
+}
+
+/// Arguments that belong together, such as a command's options.
+pub trait Arguments {
+    fn add_to(self, command: Command) -> Command;
 }
 
 /// What a command does to its connection, besides its reply.
@@ -61,16 +68,32 @@ pub(crate) enum Effect {
     Nothing,
     /// The connection remembers it, so nobody else may be given the connection afterwards.
     Remembered,
+    Watched,
+    Unwatched,
     /// It isn't answered by exactly one reply, or it changes the protocol.
     Unanswered,
 }
 
-#[derive(Clone, Debug)]
+/// How long a command may keep the server from answering.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Wait {
+    None,
+    AtMost(Duration),
+    Forever,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct Command {
     pub(crate) arguments: Vec<Vec<u8>>,
 }
 
+/// The same as `Command::new`.
+pub fn cmd(name: &str) -> Command {
+    Command::new(name)
+}
+
 impl Command {
+    /// A subcommand is an argument, as in `Command::new("CONFIG").arg("GET")`.
     pub fn new(name: &str) -> Command {
         Command { arguments: vec![name.to_argument()] }
     }
@@ -87,7 +110,43 @@ impl Command {
         self
     }
 
-    fn word(&self, index: usize) -> String {
+    /// Adds each pair's first and then its second.
+    pub fn pairs<A: Argument, B: Argument>(mut self, pairs: &[(A, B)]) -> Command {
+        for (first, second) in pairs {
+            self.arguments.push(first.to_argument());
+            self.arguments.push(second.to_argument());
+        }
+        self
+    }
+
+    /// Adds how many arguments there are, and then the arguments.
+    pub fn counted<T: Argument>(self, arguments: &[T]) -> Command {
+        self.arg(arguments.len()).args(arguments)
+    }
+
+    pub fn with<T: Arguments>(self, options: T) -> Command {
+        options.add_to(self)
+    }
+
+    /// Adds the word if `is_on`.
+    pub fn flag(self, word: &str, is_on: bool) -> Command {
+        if is_on { self.arg(word) } else { self }
+    }
+
+    /// Adds the word and the argument if there is one.
+    pub fn option<T: Argument>(self, word: &str, argument: Option<T>) -> Command {
+        match argument {
+            Some(argument) => self.arg(word).arg(argument),
+            None => self,
+        }
+    }
+
+    /// The name and the arguments, as they are sent.
+    pub fn words(&self) -> &[Vec<u8>] {
+        &self.arguments
+    }
+
+    pub(crate) fn word(&self, index: usize) -> String {
         match self.arguments.get(index) {
             Some(word) => String::from_utf8_lossy(word).to_ascii_uppercase(),
             None => String::new(),
@@ -97,12 +156,59 @@ impl Command {
     pub(crate) fn effect(&self) -> Effect {
         match self.word(0).as_str() {
             "SUBSCRIBE" | "PSUBSCRIBE" | "SSUBSCRIBE" | "UNSUBSCRIBE" | "PUNSUBSCRIBE" | "SUNSUBSCRIBE" | "MONITOR"
-            | "HELLO" | "RESET" | "QUIT" | "SYNC" | "PSYNC" => Effect::Unanswered,
-            "CLIENT" if self.word(1) == "REPLY" => Effect::Unanswered,
-            "CLIENT" | "SELECT" | "AUTH" | "MULTI" | "EXEC" | "DISCARD" | "WATCH" | "UNWATCH" | "READONLY"
-            | "READWRITE" | "ASKING" => Effect::Remembered,
-            "SCRIPT" if self.word(1) == "DEBUG" => Effect::Remembered,
+            | "HELLO" | "RESET" | "QUIT" | "SYNC" | "PSYNC" | "REPLCONF" | "SHUTDOWN" => Effect::Unanswered,
+            "CLIENT" => match self.word(1).as_str() {
+                "REPLY" => Effect::Unanswered,
+                "CACHING" | "NO-EVICT" | "NO-TOUCH" | "SETNAME" | "SETINFO" | "TRACKING" => Effect::Remembered,
+                _ => Effect::Nothing,
+            },
+            "SELECT" | "AUTH" | "MULTI" | "EXEC" | "DISCARD" | "READONLY" | "READWRITE" | "ASKING" => {
+                Effect::Remembered
+            }
+            "WATCH" => Effect::Watched,
+            "UNWATCH" => Effect::Unwatched,
+            "SCRIPT" if self.word(1) == "DEBUG" => Effect::Unanswered,
             _ => Effect::Nothing,
         }
+    }
+
+    /// The server's own timeout in the command, for the commands that have one.
+    pub(crate) fn wait(&self) -> Wait {
+        let (word, unit) = match self.word(0).as_str() {
+            "BLPOP" | "BRPOP" | "BRPOPLPUSH" | "BLMOVE" | "BZPOPMIN" | "BZPOPMAX" => (self.arguments.last(), 1.0),
+            "BLMPOP" | "BZMPOP" => (self.arguments.get(1), 1.0),
+            "WAIT" => (self.arguments.get(2), 0.001),
+            "WAITAOF" => (self.arguments.get(3), 0.001),
+            "XREAD" => (self.after(1, "BLOCK", "STREAMS"), 0.001),
+            // Behind the names of the group and the consumer, which can be any words.
+            "XREADGROUP" => (self.after(4, "BLOCK", "STREAMS"), 0.001),
+            _ => return Wait::None,
+        };
+        let text = match word {
+            Some(word) => String::from_utf8_lossy(word).into_owned(),
+            None => return Wait::None,
+        };
+        match text.parse::<f64>() {
+            Ok(time) if time == 0.0 => Wait::Forever,
+            Ok(time) => match Duration::try_from_secs_f64(time * unit) {
+                Ok(time) => Wait::AtMost(time),
+                Err(_) => Wait::None,
+            },
+            Err(_) => Wait::None,
+        }
+    }
+
+    /// The argument behind an option, which comes at `start` or later and before the word `end`.
+    fn after(&self, start: usize, option: &str, end: &str) -> Option<&Vec<u8>> {
+        for i in start..self.arguments.len() {
+            let word = self.word(i);
+            if word == end {
+                return None;
+            }
+            if word == option {
+                return self.arguments.get(i + 1);
+            }
+        }
+        None
     }
 }

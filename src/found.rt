@@ -1,0 +1,209 @@
+//! Replies that have a shape of their own.
+
+#![dialect(Rust)]
+
+use crate::error::{Error, Result};
+use crate::from_value::FromValue;
+use crate::value::Value;
+use std::collections::BTreeMap;
+
+/// When a key expires, in the command's own unit.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Ttl {
+    NoKey,
+    /// The key never expires.
+    Never,
+    Is(u64),
+}
+
+impl FromValue for Ttl {
+    fn from_value(value: Value) -> Result<Ttl> {
+        match i64::from_value(value)? {
+            -2 => Ok(Ttl::NoKey),
+            -1 => Ok(Ttl::Never),
+            time => u64::try_from(time).map(Ttl::Is).map_err(|_| Error::Type("a time")),
+        }
+    }
+}
+
+/// An entry of a stream.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Entry {
+    pub id: String,
+    /// None if the entry was deleted while a consumer still had it.
+    pub fields: Option<Vec<(Vec<u8>, Vec<u8>)>>,
+}
+
+impl FromValue for Entry {
+    fn from_value(value: Value) -> Result<Entry> {
+        let (id, fields) = <(String, Option<Vec<(Vec<u8>, Vec<u8>)>>)>::from_value(value)?;
+        Ok(Entry { id, fields })
+    }
+}
+
+/// What `xautoclaim` took over.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Claimed {
+    /// Where to go on, or `0-0` at the end.
+    pub next: String,
+    pub entries: Vec<Entry>,
+    /// Entries that no longer exist. Redis 6 doesn't tell.
+    pub deleted: Vec<String>,
+}
+
+impl FromValue for Claimed {
+    fn from_value(value: Value) -> Result<Claimed> {
+        let mut items = Vec::<Value>::from_value(value)?.into_iter();
+        match (items.next(), items.next()) {
+            (Some(next), Some(entries)) => Ok(Claimed {
+                next: String::from_value(next)?,
+                entries: Vec::from_value(entries)?,
+                deleted: match items.next() {
+                    Some(deleted) => Vec::from_value(deleted)?,
+                    None => Vec::new(),
+                },
+            }),
+            _ => Err(Error::Type("claimed entries")),
+        }
+    }
+}
+
+/// How many entries a group's consumers have but haven't acknowledged.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Pending {
+    pub count: i64,
+    pub first: Option<String>,
+    pub last: Option<String>,
+    /// Each consumer's name and how many it has.
+    pub consumers: Vec<(String, i64)>,
+}
+
+impl FromValue for Pending {
+    fn from_value(value: Value) -> Result<Pending> {
+        let (count, first, last, consumers) = FromValue::from_value(value)?;
+        Ok(Pending { count, first, last, consumers })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PendingEntry {
+    pub id: String,
+    pub consumer: String,
+    /// Milliseconds since the last delivery.
+    pub idle: u64,
+    pub deliveries: u64,
+}
+
+impl FromValue for PendingEntry {
+    fn from_value(value: Value) -> Result<PendingEntry> {
+        let (id, consumer, idle, deliveries) = FromValue::from_value(value)?;
+        Ok(PendingEntry { id, consumer, idle, deliveries })
+    }
+}
+
+/// A member that a geographic search found.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Found {
+    pub member: Vec<u8>,
+    /// From the middle of the search, in its unit.
+    pub distance: f64,
+    pub hash: i64,
+    /// Longitude and latitude.
+    pub position: (f64, f64),
+}
+
+impl FromValue for Found {
+    fn from_value(value: Value) -> Result<Found> {
+        let (member, distance, hash, position) = FromValue::from_value(value)?;
+        Ok(Found { member, distance, hash, position })
+    }
+}
+
+/// `field:value` lines, as `info` gives. Lines that start with `#` are headings.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Info(pub BTreeMap<String, String>);
+
+impl Info {
+    pub fn get(&self, field: &str) -> Option<&str> {
+        self.0.get(field).map(|value| value.as_str())
+    }
+}
+
+impl FromValue for Info {
+    fn from_value(value: Value) -> Result<Info> {
+        let text = String::from_value(value)?;
+        let mut fields = BTreeMap::new();
+        for line in text.lines() {
+            if line.starts_with('#') {
+                continue;
+            }
+            if let Some((field, value)) = line.split_once(':') {
+                fields.insert(field.to_string(), value.to_string());
+            }
+        }
+        Ok(Info(fields))
+    }
+}
+
+/// A connection's `field=value` words, as `client_info` gives.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ClientInfo(pub BTreeMap<String, String>);
+
+impl ClientInfo {
+    pub fn get(&self, field: &str) -> Option<&str> {
+        self.0.get(field).map(|value| value.as_str())
+    }
+
+    fn read(line: &str) -> ClientInfo {
+        let mut fields = BTreeMap::new();
+        for word in line.split_whitespace() {
+            if let Some((field, value)) = word.split_once('=') {
+                fields.insert(field.to_string(), value.to_string());
+            }
+        }
+        ClientInfo(fields)
+    }
+}
+
+impl FromValue for ClientInfo {
+    fn from_value(value: Value) -> Result<ClientInfo> {
+        Ok(ClientInfo::read(&String::from_value(value)?))
+    }
+}
+
+/// One connection for each line.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Clients(pub Vec<ClientInfo>);
+
+impl FromValue for Clients {
+    fn from_value(value: Value) -> Result<Clients> {
+        let text = String::from_value(value)?;
+        let mut clients = Vec::new();
+        for line in text.lines() {
+            if !line.is_empty() {
+                clients.push(ClientInfo::read(line));
+            }
+        }
+        Ok(Clients(clients))
+    }
+}
+
+/// A command that took long.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Slow {
+    pub id: i64,
+    /// Seconds since 1970.
+    pub time: i64,
+    pub microseconds: i64,
+    /// The command, which Redis shortens if it is long.
+    pub words: Vec<Vec<u8>>,
+    pub client_address: String,
+    pub client_name: String,
+}
+
+impl FromValue for Slow {
+    fn from_value(value: Value) -> Result<Slow> {
+        let (id, time, microseconds, words, client_address, client_name) = FromValue::from_value(value)?;
+        Ok(Slow { id, time, microseconds, words, client_address, client_name })
+    }
+}

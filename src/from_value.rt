@@ -4,9 +4,20 @@
 
 use crate::error::{Error, Result};
 use crate::value::Value;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::hash::Hash;
 
 pub trait FromValue: Sized {
     fn from_value(value: Value) -> Result<Self>;
+
+    /// Reads a list's items. RESP2 has no maps and gives keys and values in turn, so pairs have their own.
+    fn from_items(items: Vec<Value>) -> Result<Vec<Self>> {
+        let mut out = Vec::new();
+        for item in items {
+            out.push(Self::from_value(item)?);
+        }
+        Ok(out)
+    }
 }
 
 impl FromValue for Value {
@@ -38,6 +49,32 @@ impl FromValue for i64 {
     }
 }
 
+macro_rules! smaller {
+    ($($number:ty)*) => {$(
+        impl FromValue for $number {
+            fn from_value(value: Value) -> Result<$number> {
+                <$number>::try_from(i64::from_value(value)?).map_err(|_| Error::Type("a number in range"))
+            }
+        }
+    )*};
+}
+
+smaller!(i8 i16 i32 isize u16 u32 usize);
+
+/// Cursors use all 64 bits.
+impl FromValue for u64 {
+    fn from_value(value: Value) -> Result<u64> {
+        match value {
+            Value::Integer(number) => u64::try_from(number).map_err(|_| Error::Type("a number in range")),
+            Value::Attributed(_, value) => u64::from_value(*value),
+            value => match String::from_value(value) {
+                Ok(text) => text.parse::<u64>().map_err(|_| Error::Type("a number in range")),
+                Err(_) => Err(Error::Type("an integer")),
+            },
+        }
+    }
+}
+
 impl FromValue for f64 {
     fn from_value(value: Value) -> Result<f64> {
         match value {
@@ -52,12 +89,14 @@ impl FromValue for f64 {
     }
 }
 
+/// Besides booleans these are 0 and 1, and for a command that may decline, `OK` and null.
 impl FromValue for bool {
     fn from_value(value: Value) -> Result<bool> {
         match value {
             Value::Boolean(is) => Ok(is),
-            Value::Integer(0) => Ok(false),
+            Value::Integer(0) | Value::Null => Ok(false),
             Value::Integer(1) => Ok(true),
+            Value::Status(text) if text == "OK" => Ok(true),
             Value::Attributed(_, value) => bool::from_value(*value),
             _ => Err(Error::Type("a boolean")),
         }
@@ -69,6 +108,8 @@ impl FromValue for Vec<u8> {
         match value {
             Value::Bytes(bytes) | Value::Verbatim(_, bytes) => Ok(bytes),
             Value::Status(text) | Value::BigNumber(text) => Ok(text.into_bytes()),
+            Value::Integer(number) => Ok(number.to_string().into_bytes()),
+            Value::Double(number) => Ok(number.to_string().into_bytes()),
             Value::Attributed(_, value) => Vec::<u8>::from_value(*value),
             _ => Err(Error::Type("a string")),
         }
@@ -90,33 +131,95 @@ impl<T: FromValue> FromValue for Option<T> {
     }
 }
 
-/// The items of an array or a set, or the pairs of a map.
+/// The items of an array or a set, or the pairs of a map. Null is an empty list.
 impl<T: FromValue> FromValue for Vec<T> {
     fn from_value(value: Value) -> Result<Vec<T>> {
-        let items = match value {
-            Value::Array(items) | Value::Set(items) => items,
-            Value::Map(pairs) => pairs.into_iter().map(|(key, value)| Value::Array(vec![key, value])).collect(),
-            Value::Attributed(_, value) => return Vec::<T>::from_value(*value),
-            _ => return Err(Error::Type("a list")),
-        };
-        let mut out = Vec::new();
-        for item in items {
-            out.push(T::from_value(item)?);
+        match value {
+            Value::Null => Ok(Vec::new()),
+            Value::Array(items) | Value::Set(items) | Value::Push(items) => T::from_items(items),
+            Value::Map(pairs) => {
+                T::from_items(pairs.into_iter().map(|(key, value)| Value::Array(vec![key, value])).collect())
+            }
+            Value::Attributed(_, value) => Vec::<T>::from_value(*value),
+            _ => Err(Error::Type("a list")),
         }
-        Ok(out)
     }
 }
 
-/// An array of two.
-impl<A: FromValue, B: FromValue> FromValue for (A, B) {
-    fn from_value(value: Value) -> Result<(A, B)> {
-        match value {
-            Value::Array(mut items) if items.len() == 2 => match (items.pop(), items.pop()) {
-                (Some(second), Some(first)) => Ok((A::from_value(first)?, B::from_value(second)?)),
-                _ => Err(Error::Type("a pair")),
-            },
-            Value::Attributed(_, value) => <(A, B)>::from_value(*value),
-            _ => Err(Error::Type("a pair")),
-        }
+impl<K: FromValue + Ord, V: FromValue> FromValue for BTreeMap<K, V> {
+    fn from_value(value: Value) -> Result<BTreeMap<K, V>> {
+        Ok(Vec::<(K, V)>::from_value(value)?.into_iter().collect())
     }
+}
+
+impl<K: FromValue + Hash + Eq, V: FromValue> FromValue for HashMap<K, V> {
+    fn from_value(value: Value) -> Result<HashMap<K, V>> {
+        Ok(Vec::<(K, V)>::from_value(value)?.into_iter().collect())
+    }
+}
+
+impl<T: FromValue + Ord> FromValue for BTreeSet<T> {
+    fn from_value(value: Value) -> Result<BTreeSet<T>> {
+        Ok(Vec::<T>::from_value(value)?.into_iter().collect())
+    }
+}
+
+impl<T: FromValue + Hash + Eq> FromValue for HashSet<T> {
+    fn from_value(value: Value) -> Result<HashSet<T>> {
+        Ok(Vec::<T>::from_value(value)?.into_iter().collect())
+    }
+}
+
+macro_rules! tuples {
+    ($($count:literal: $($name:ident)*;)*) => {$(
+        /// An array of as many items.
+        impl<$($name: FromValue),*> FromValue for ($($name,)*) {
+            fn from_value(value: Value) -> Result<Self> {
+                let items = match value {
+                    Value::Array(items) if items.len() == $count => items,
+                    Value::Attributed(_, value) => return Self::from_value(*value),
+                    _ => return Err(Error::Type("a list of the tuple's length")),
+                };
+                let mut items = items.into_iter();
+                Ok(($(
+                    match items.next() {
+                        Some(item) => $name::from_value(item)?,
+                        None => return Err(Error::Type("a list of the tuple's length")),
+                    },
+                )*))
+            }
+
+            fn from_items(items: Vec<Value>) -> Result<Vec<Self>> {
+                let mut out = Vec::new();
+                if items.iter().all(|item| matches!(item, Value::Array(inner) if inner.len() == $count)) {
+                    for item in items {
+                        out.push(Self::from_value(item)?);
+                    }
+                    return Ok(out);
+                }
+                if items.len() % $count != 0 {
+                    return Err(Error::Type("a list of tuples"));
+                }
+                let mut group = Vec::new();
+                for item in items {
+                    group.push(item);
+                    if group.len() == $count {
+                        out.push(Self::from_value(Value::Array(std::mem::take(&mut group)))?);
+                    }
+                }
+                Ok(out)
+            }
+        }
+    )*};
+}
+
+tuples! {
+    1: A;
+    2: A B;
+    3: A B C;
+    4: A B C D;
+    5: A B C D E;
+    6: A B C D E F;
+    7: A B C D E F G;
+    8: A B C D E F G H;
 }

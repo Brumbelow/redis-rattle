@@ -1,0 +1,539 @@
+//! What commands can be asked to do besides the usual.
+
+#![dialect(Rust)]
+
+use crate::command::{Argument, Arguments, Command};
+use std::time::{Duration, SystemTime};
+
+fn milliseconds(time: Duration) -> u64 {
+    // Redis refuses 0, and a shorter time than asked for would be wrong.
+    (time.as_micros().div_ceil(1000) as u64).max(1)
+}
+
+macro_rules! words {
+    ($($(#[$note:meta])* $name:ident { $($(#[$about:meta])* $choice:ident = $($word:literal)|+),* $(,)? })*) => {$(
+        $(#[$note])*
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        pub enum $name {
+            $($(#[$about])* $choice,)*
+        }
+
+        impl Arguments for $name {
+            fn add_to(self, command: Command) -> Command {
+                match self {
+                    $($name::$choice => command$(.flag($word, !$word.is_empty()))+,)*
+                }
+            }
+        }
+    )*};
+}
+
+words! {
+    /// Which keys, fields or members a write applies to.
+    When {
+        Always = "",
+        /// Only one that isn't there yet.
+        New = "NX",
+        /// Only one that is there already.
+        Existing = "XX",
+    }
+    /// Whether `expire` replaces the expiry that a key has.
+    Replace {
+        Always = "",
+        /// Only if the key never expires.
+        IfNone = "NX",
+        /// Only if the key expires already.
+        IfSome = "XX",
+        /// Only by a later one.
+        IfLater = "GT",
+        /// Only by an earlier one.
+        IfEarlier = "LT",
+    }
+    /// An end of a list.
+    Side { Left = "LEFT", Right = "RIGHT" }
+    Place { Before = "BEFORE", After = "AFTER" }
+    /// Which end of a sorted set.
+    End { Lowest = "MIN", Highest = "MAX" }
+    /// What the indexes of `bitcount` and `bitpos` count.
+    Unit { Bytes = "BYTE", Bits = "BIT" }
+    BitOperation { And = "AND", Or = "OR", Xor = "XOR", Not = "NOT" }
+    /// What `bitfield` does when a number leaves its range, from there on.
+    Overflow { Wrap = "WRAP", Saturate = "SAT", Fail = "FAIL" }
+    /// How the scores of a member that is in several sets become one.
+    Aggregate { Sum = "", Lowest = "AGGREGATE" | "MIN", Highest = "AGGREGATE" | "MAX" }
+    Distance { Meters = "M", Kilometers = "KM", Feet = "FT", Miles = "MI" }
+    Order { Default = "", Ascending = "ASC", Descending = "DESC" }
+    /// Whether a flush happens in the background.
+    Flush { Default = "", Now = "SYNC", Later = "ASYNC" }
+    /// What `function_restore` does with the functions that are there.
+    Restore { Append = "APPEND", Flush = "FLUSH", Replace = "REPLACE" }
+    /// Which commands `client_pause` holds back.
+    Pause { All = "ALL", Writes = "WRITE" }
+    /// How `client_unblock` ends the wait.
+    Unblock { AsTimeout = "TIMEOUT", AsError = "ERROR" }
+    /// Whether `cluster_reset` also gives the node a new ID.
+    ClusterReset { Soft = "SOFT", Hard = "HARD" }
+    ClusterFailover { Default = "", Force = "FORCE", TakeOver = "TAKEOVER" }
+}
+
+/// When a key goes away.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Expiry {
+    Never,
+    After(Duration),
+    At(SystemTime),
+    /// When it would have before.
+    Unchanged,
+}
+
+impl Expiry {
+    fn add(self, command: Command, never: &str, unchanged: &str) -> Command {
+        match self {
+            Expiry::Never => command.flag(never, !never.is_empty()),
+            Expiry::After(time) => command.arg("PX").arg(milliseconds(time)),
+            Expiry::At(time) => {
+                let since = time.duration_since(SystemTime::UNIX_EPOCH).unwrap_or(Duration::ZERO);
+                command.arg("PXAT").arg(milliseconds(since))
+            }
+            Expiry::Unchanged => command.flag(unchanged, !unchanged.is_empty()),
+        }
+    }
+}
+
+/// `getex`'s expiry, which leaves the key's as it is unless told otherwise.
+pub(crate) fn getex_expiry(command: Command, expiry: Expiry) -> Command {
+    expiry.add(command, "PERSIST", "")
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct SetOptions {
+    pub when: When,
+    pub expiry: Expiry,
+}
+
+impl Default for SetOptions {
+    fn default() -> SetOptions {
+        SetOptions { when: When::Always, expiry: Expiry::Never }
+    }
+}
+
+impl Arguments for SetOptions {
+    fn add_to(self, command: Command) -> Command {
+        self.expiry.add(command.with(self.when), "", "KEEPTTL")
+    }
+}
+
+/// A step of `bitfield`. A type is `i` or `u` and a number of bits, such as `u8`. An offset counts bits, or numbers of
+/// that type if it starts with `#`.
+#[derive(Clone, Debug)]
+pub enum BitStep {
+    Get(String, String),
+    Set(String, String, i64),
+    Add(String, String, i64),
+    Overflow(Overflow),
+}
+
+impl Arguments for &[BitStep] {
+    fn add_to(self, mut command: Command) -> Command {
+        for step in self {
+            command = match step {
+                BitStep::Get(kind, offset) => command.arg("GET").arg(kind).arg(offset),
+                BitStep::Set(kind, offset, value) => command.arg("SET").arg(kind).arg(offset).arg(*value),
+                BitStep::Add(kind, offset, by) => command.arg("INCRBY").arg(kind).arg(offset).arg(*by),
+                BitStep::Overflow(way) => command.arg("OVERFLOW").with(*way),
+            };
+        }
+        command
+    }
+}
+
+/// Which keys or members a scan gives, and about how many at a time.
+#[derive(Clone, Debug, Default)]
+pub struct ScanOptions {
+    pub matching: Option<Vec<u8>>,
+    pub count: Option<u64>,
+    /// Only keys of this type, such as `hash`. Only `scan` takes it.
+    pub kind: Option<String>,
+}
+
+impl ScanOptions {
+    pub fn matching<P: Argument>(pattern: P) -> ScanOptions {
+        ScanOptions { matching: Some(pattern.to_argument()), ..Default::default() }
+    }
+}
+
+impl Arguments for ScanOptions {
+    fn add_to(self, command: Command) -> Command {
+        command.option("MATCH", self.matching).option("COUNT", self.count).option("TYPE", self.kind)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct SortOptions {
+    /// Sorts by other keys, such as `weight_*`.
+    pub by: Option<String>,
+    /// Where to start and how many to give.
+    pub limit: Option<(i64, i64)>,
+    /// Gives other keys' values, such as `name_*`, instead of the items.
+    pub get: Vec<String>,
+    pub order: Order,
+    pub is_alphabetic: bool,
+}
+
+impl Default for SortOptions {
+    fn default() -> SortOptions {
+        SortOptions { by: None, limit: None, get: Vec::new(), order: Order::Default, is_alphabetic: false }
+    }
+}
+
+impl Arguments for SortOptions {
+    fn add_to(self, command: Command) -> Command {
+        let mut command = limited(command.option("BY", self.by), self.limit);
+        for pattern in &self.get {
+            command = command.arg("GET").arg(pattern);
+        }
+        command.with(self.order).flag("ALPHA", self.is_alphabetic)
+    }
+}
+
+/// Where to start and how many to give.
+pub(crate) fn limited(command: Command, limit: Option<(i64, i64)>) -> Command {
+    match limit {
+        Some((start, count)) => command.arg("LIMIT").arg(start).arg(count),
+        None => command,
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RestoreOptions {
+    pub replaces: bool,
+    /// The time to live is a time since 1970.
+    pub is_absolute: bool,
+    /// Seconds since the key was used.
+    pub idle_time: Option<u64>,
+    pub frequency: Option<u64>,
+}
+
+impl Arguments for RestoreOptions {
+    fn add_to(self, command: Command) -> Command {
+        command
+            .flag("REPLACE", self.replaces)
+            .flag("ABSTTL", self.is_absolute)
+            .option("IDLETIME", self.idle_time)
+            .option("FREQ", self.frequency)
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct MigrateOptions {
+    /// Leaves the keys here too.
+    pub copies: bool,
+    pub replaces: bool,
+    pub user: Option<String>,
+    pub password: Option<String>,
+}
+
+impl Arguments for MigrateOptions {
+    fn add_to(self, command: Command) -> Command {
+        let command = command.flag("COPY", self.copies).flag("REPLACE", self.replaces);
+        match (self.user, self.password) {
+            (Some(user), Some(password)) => command.arg("AUTH2").arg(user).arg(password),
+            (_, password) => command.option("AUTH", password),
+        }
+    }
+}
+
+/// How `lpos` searches.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PositionOptions {
+    /// Which match to start from. A negative one counts from the list's end.
+    pub rank: Option<i64>,
+    /// How many items to look at.
+    pub most_compared: Option<u64>,
+}
+
+impl Arguments for PositionOptions {
+    fn add_to(self, command: Command) -> Command {
+        command.option("RANK", self.rank).option("MAXLEN", self.most_compared)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ZaddOptions {
+    pub when: When,
+    /// Changes a member's score only to a higher one. New members are still added.
+    pub only_higher: bool,
+    pub only_lower: bool,
+    /// Counts the members that were changed too.
+    pub counts_changed: bool,
+}
+
+impl Default for ZaddOptions {
+    fn default() -> ZaddOptions {
+        ZaddOptions { when: When::Always, only_higher: false, only_lower: false, counts_changed: false }
+    }
+}
+
+impl Arguments for ZaddOptions {
+    fn add_to(self, command: Command) -> Command {
+        command
+            .with(self.when)
+            .flag("GT", self.only_higher)
+            .flag("LT", self.only_lower)
+            .flag("CH", self.counts_changed)
+    }
+}
+
+/// The members that `zrange_with` gives. Its ends are places, or scores or words such as `(1`, `-inf`, `[a` and `+`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RangeOptions {
+    pub by_score: bool,
+    pub by_word: bool,
+    /// Highest first. The first end is then the higher one.
+    pub is_reversed: bool,
+    pub limit: Option<(i64, i64)>,
+}
+
+impl Arguments for RangeOptions {
+    fn add_to(self, command: Command) -> Command {
+        let command = command.flag("BYSCORE", self.by_score).flag("BYLEX", self.by_word);
+        limited(command.flag("REV", self.is_reversed), self.limit)
+    }
+}
+
+/// How sorted sets are combined.
+#[derive(Clone, Debug)]
+pub struct CombineOptions {
+    /// What to multiply each set's scores by. Either empty or one for each set.
+    pub weights: Vec<f64>,
+    pub aggregate: Aggregate,
+}
+
+impl Default for CombineOptions {
+    fn default() -> CombineOptions {
+        CombineOptions { weights: Vec::new(), aggregate: Aggregate::Sum }
+    }
+}
+
+impl Arguments for CombineOptions {
+    fn add_to(self, command: Command) -> Command {
+        let command = command.flag("WEIGHTS", !self.weights.is_empty()).args(&self.weights);
+        command.with(self.aggregate)
+    }
+}
+
+/// The middle of a geographic search.
+#[derive(Clone, Debug)]
+pub enum Center {
+    Member(Vec<u8>),
+    /// Longitude and latitude.
+    At(f64, f64),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Area {
+    Circle { radius: f64, unit: Distance },
+    Box { width: f64, height: f64, unit: Distance },
+}
+
+#[derive(Clone, Debug)]
+pub struct GeoSearch {
+    pub center: Center,
+    pub area: Area,
+    pub order: Order,
+    pub count: Option<u64>,
+    /// Stops at the first `count` that are found, which may not be the nearest.
+    pub takes_any: bool,
+}
+
+impl GeoSearch {
+    pub fn new(center: Center, area: Area) -> GeoSearch {
+        GeoSearch { center, area, order: Order::Default, count: None, takes_any: false }
+    }
+}
+
+impl Arguments for GeoSearch {
+    fn add_to(self, command: Command) -> Command {
+        let command = match self.center {
+            Center::Member(member) => command.arg("FROMMEMBER").arg(member),
+            Center::At(longitude, latitude) => command.arg("FROMLONLAT").arg(longitude).arg(latitude),
+        };
+        let command = match self.area {
+            Area::Circle { radius, unit } => command.arg("BYRADIUS").arg(radius).with(unit),
+            Area::Box { width, height, unit } => command.arg("BYBOX").arg(width).arg(height).with(unit),
+        };
+        command.with(self.order).option("COUNT", self.count).flag("ANY", self.takes_any && self.count.is_some())
+    }
+}
+
+/// The options of the older `georadius` commands.
+#[derive(Clone, Copy, Debug)]
+pub struct RadiusOptions {
+    pub order: Order,
+    pub count: Option<u64>,
+    pub takes_any: bool,
+}
+
+impl Default for RadiusOptions {
+    fn default() -> RadiusOptions {
+        RadiusOptions { order: Order::Default, count: None, takes_any: false }
+    }
+}
+
+impl Arguments for RadiusOptions {
+    fn add_to(self, command: Command) -> Command {
+        command.option("COUNT", self.count).flag("ANY", self.takes_any && self.count.is_some()).with(self.order)
+    }
+}
+
+/// How much of a stream to keep.
+#[derive(Clone, Debug)]
+pub enum Trim {
+    /// The newest so many entries.
+    Length(u64),
+    /// The entries from this ID on.
+    From(String),
+    /// About so many, which is faster. It never removes more than asked for.
+    AboutLength(u64),
+    AboutFrom(String),
+}
+
+impl Arguments for Trim {
+    fn add_to(self, command: Command) -> Command {
+        match self {
+            Trim::Length(length) => command.arg("MAXLEN").arg("=").arg(length),
+            Trim::From(id) => command.arg("MINID").arg("=").arg(id),
+            Trim::AboutLength(length) => command.arg("MAXLEN").arg("~").arg(length),
+            Trim::AboutFrom(id) => command.arg("MINID").arg("~").arg(id),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct XaddOptions {
+    /// Adds nothing if there is no such stream.
+    pub only_existing: bool,
+    pub trim: Option<Trim>,
+}
+
+impl Arguments for XaddOptions {
+    fn add_to(self, command: Command) -> Command {
+        let command = command.flag("NOMKSTREAM", self.only_existing);
+        match self.trim {
+            Some(trim) => command.with(trim),
+            None => command,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ReadOptions {
+    /// The most entries of each stream.
+    pub count: Option<u64>,
+    /// How long to wait for an entry if there is none, in milliseconds. 0 waits for ever.
+    pub block: Option<u64>,
+    /// Counts entries as acknowledged at once. Only `xreadgroup` takes it.
+    pub needs_no_ack: bool,
+}
+
+impl Arguments for ReadOptions {
+    fn add_to(self, command: Command) -> Command {
+        command.option("COUNT", self.count).option("BLOCK", self.block).flag("NOACK", self.needs_no_ack)
+    }
+}
+
+/// How `xclaim` changes the entries that it takes over.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ClaimOptions {
+    /// Milliseconds since the last delivery.
+    pub idle: Option<u64>,
+    /// Milliseconds since 1970 of the last delivery.
+    pub time: Option<u64>,
+    pub deliveries: Option<u64>,
+    /// Takes entries over that nobody had yet.
+    pub is_forced: bool,
+}
+
+impl Arguments for ClaimOptions {
+    fn add_to(self, command: Command) -> Command {
+        command
+            .option("IDLE", self.idle)
+            .option("TIME", self.time)
+            .option("RETRYCOUNT", self.deliveries)
+            .flag("FORCE", self.is_forced)
+    }
+}
+
+/// Which connections `client_kill` closes: the ones that fit everything that is given.
+#[derive(Clone, Debug, Default)]
+pub struct KillOptions {
+    pub id: Option<i64>,
+    /// `normal`, `master`, `replica` or `pubsub`.
+    pub kind: Option<String>,
+    pub user: Option<String>,
+    pub address: Option<String>,
+    pub local_address: Option<String>,
+    /// Closes the caller's own connection too.
+    pub includes_me: bool,
+}
+
+impl Arguments for KillOptions {
+    fn add_to(self, command: Command) -> Command {
+        command
+            .option("ID", self.id)
+            .option("TYPE", self.kind)
+            .option("USER", self.user)
+            .option("ADDR", self.address)
+            .option("LADDR", self.local_address)
+            .arg("SKIPME")
+            .arg(if self.includes_me { "no" } else { "yes" })
+    }
+}
+
+/// How the server tells of changed keys. See Redis's `CLIENT TRACKING`.
+#[derive(Clone, Debug, Default)]
+pub struct TrackingOptions {
+    /// The connection that is told, instead of this one.
+    pub redirect: Option<i64>,
+    pub prefixes: Vec<String>,
+    /// Tells of every key with one of the prefixes, whether it was read or not.
+    pub is_broadcast: bool,
+    pub opts_in: bool,
+    pub opts_out: bool,
+    /// Doesn't tell of the connection's own changes.
+    pub skips_own: bool,
+}
+
+impl Arguments for TrackingOptions {
+    fn add_to(self, command: Command) -> Command {
+        let mut command = command.option("REDIRECT", self.redirect);
+        for prefix in &self.prefixes {
+            command = command.arg("PREFIX").arg(prefix);
+        }
+        command
+            .flag("BCAST", self.is_broadcast)
+            .flag("OPTIN", self.opts_in)
+            .flag("OPTOUT", self.opts_out)
+            .flag("NOLOOP", self.skips_own)
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct FailoverOptions {
+    /// The host and port of the replica that takes over.
+    pub to: Option<(String, u16)>,
+    /// Takes over even if the replica hasn't caught up in time.
+    pub is_forced: bool,
+    /// Milliseconds.
+    pub timeout: Option<u64>,
+}
+
+impl Arguments for FailoverOptions {
+    fn add_to(self, command: Command) -> Command {
+        let command = match self.to {
+            Some((host, port)) => command.arg("TO").arg(host).arg(port).flag("FORCE", self.is_forced),
+            None => command,
+        };
+        command.option("TIMEOUT", self.timeout)
+    }
+}
