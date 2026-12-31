@@ -1,0 +1,163 @@
+//! TLS for the `redis` crate, from OpenSSL.
+//!
+//! The proofs take it on trust that each function of `openssl.c` is safe with any arguments.
+
+#![dialect(Rust)]
+
+use redis::{Error, Options, Result, Session, Tls};
+use std::ffi::c_int;
+use std::io;
+use std::sync::Arc;
+
+unsafe extern "C" {
+    safe fn redis_tls_context(
+        authorities: &[u8], folder: &[u8], certificate: &[u8], key: &[u8], password: &[u8], why: &mut [u8],
+    ) -> i64;
+    safe fn redis_tls_session(context: i64, host: &[u8], is_checked: bool, why: &mut [u8]) -> i64;
+    safe fn redis_tls_shake(session: i64, why: &mut [u8]) -> c_int;
+    safe fn redis_tls_feed(session: i64, bytes: &[u8]) -> bool;
+    safe fn redis_tls_drain(session: i64, bytes: &mut [u8]) -> c_int;
+    safe fn redis_tls_read(session: i64, bytes: &mut [u8], why: &mut [u8]) -> c_int;
+    safe fn redis_tls_write(session: i64, bytes: &[u8], why: &mut [u8]) -> bool;
+    safe fn redis_tls_end(session: i64);
+    safe fn redis_tls_free(number: i64);
+}
+
+/// The answer of a call that needs more bytes from the server.
+const MORE: c_int = -1;
+
+/// Whom to trust and who to be. Files are in the PEM format.
+#[derive(Clone, Default)]
+pub struct TlsOptions {
+    /// A file of authorities to trust. Without this and `folder` it is the system's.
+    pub authorities: Option<String>,
+    /// A folder of them, with the names that `openssl rehash` gives.
+    pub folder: Option<String>,
+    /// A file with the client's own certificate, and those between it and an authority.
+    pub certificate: Option<String>,
+    /// The certificate's key, if it is in another file.
+    pub key: Option<String>,
+    pub key_password: Option<String>,
+    /// The name that the server's certificate has to be for, if it isn't the host that the connection goes to.
+    pub name: Option<String>,
+    /// Takes any certificate, so that anybody between here and the server can read and change everything.
+    pub trusts_anybody: bool,
+}
+
+impl TlsOptions {
+    /// Trusts the authorities in a file and nobody else.
+    pub fn trusting(authorities: &str) -> TlsOptions {
+        TlsOptions { authorities: Some(authorities.to_string()), ..TlsOptions::default() }
+    }
+
+    /// Reads the files. What it gives is for `Options::tls`, and is good for any number of connections.
+    pub fn load(&self) -> Result<Arc<dyn Tls>> {
+        let bytes = |text: &Option<String>| text.clone().unwrap_or_default().into_bytes();
+        let mut why = [0; 256];
+        let number = redis_tls_context(
+            &bytes(&self.authorities),
+            &bytes(&self.folder),
+            &bytes(&self.certificate),
+            &bytes(if self.key.is_some() { &self.key } else { &self.certificate }),
+            &bytes(&self.key_password),
+            &mut why,
+        );
+        if number == 0 {
+            return Err(Error::Tls(text(&why)));
+        }
+        Ok(Arc::new(Context { number: Number(number), name: self.name.clone(), is_checked: !self.trusts_anybody }))
+    }
+
+    /// Reads a URL as `Options::parse` does, but one that starts with `rediss://`.
+    pub fn parse(&self, url: &str) -> Result<Options> {
+        match url.strip_prefix("rediss://") {
+            Some(rest) => Ok(Options { tls: Some(self.load()?), ..Options::parse(&format!("redis://{rest}"))? }),
+            None => Err(Error::Address("it has to start with rediss://")),
+        }
+    }
+}
+
+/// Reads a URL that starts with `rediss://`, and trusts the system's authorities.
+pub fn parse(url: &str) -> Result<Options> {
+    TlsOptions::default().parse(url)
+}
+
+/// Something of OpenSSL's, which goes away with this.
+#[derive(Debug)]
+struct Number(i64);
+
+impl Drop for Number {
+    fn drop(&mut self) {
+        redis_tls_free(self.0);
+    }
+}
+
+#[derive(Debug)]
+struct Context {
+    number: Number,
+    name: Option<String>,
+    is_checked: bool,
+}
+
+impl Tls for Context {
+    fn start(&self, host: &str) -> Result<Box<dyn Session>> {
+        let host = self.name.as_deref().unwrap_or(host);
+        let mut why = [0; 256];
+        let number = redis_tls_session(self.number.0, host.as_bytes(), self.is_checked, &mut why);
+        if number == 0 {
+            return Err(Error::Tls(text(&why)));
+        }
+        Ok(Box::new(Encrypted(Number(number))))
+    }
+}
+
+struct Encrypted(Number);
+
+impl Session for Encrypted {
+    fn shake(&mut self) -> Result<bool> {
+        let mut why = [0; 256];
+        match redis_tls_shake(self.0.0, &mut why) {
+            1 => Ok(true),
+            MORE => Ok(false),
+            _ => Err(Error::Tls(text(&why))),
+        }
+    }
+
+    fn feed(&mut self, bytes: &[u8]) -> io::Result<()> {
+        if redis_tls_feed(self.0.0, bytes) { Ok(()) } else { Err(io::ErrorKind::OutOfMemory.into()) }
+    }
+
+    fn drain(&mut self, buffer: &mut [u8]) -> usize {
+        within(redis_tls_drain(self.0.0, buffer), buffer).unwrap_or(0)
+    }
+
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<Option<usize>> {
+        let mut why = [0; 256];
+        match redis_tls_read(self.0.0, buffer, &mut why) {
+            MORE => Ok(None),
+            count => match within(count, buffer) {
+                Some(count) => Ok(Some(count)),
+                None => Err(io::Error::other(text(&why))),
+            },
+        }
+    }
+
+    fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
+        let mut why = [0; 256];
+        if redis_tls_write(self.0.0, bytes, &mut why) { Ok(()) } else { Err(io::Error::other(text(&why))) }
+    }
+
+    fn end(&mut self) {
+        redis_tls_end(self.0.0);
+    }
+}
+
+/// A count of bytes that C gave, if it can be one.
+fn within(count: c_int, buffer: &[u8]) -> Option<usize> {
+    usize::try_from(count).ok().filter(|count| *count <= buffer.len())
+}
+
+/// C's text, up to its end.
+fn text(why: &[u8]) -> String {
+    String::from_utf8_lossy(why.split(|byte| *byte == 0).next().unwrap_or(&[])).to_string()
+}
