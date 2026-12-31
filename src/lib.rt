@@ -1,33 +1,59 @@
-//! A Redis client. It speaks RESP3, so it needs Redis 6 or later.
+//! A Redis client.
 //!
-//! `Client` is one connection, `Pool` shares several between threads, and `Subscriber` receives published messages.
+//! `Client` is one connection, `Pool` shares several between threads, `Cluster` talks to a whole cluster, `Cached`
+//! remembers replies, and `Subscriber` receives published messages. `Commands` has a method for each command, and
+//! `Pipeline` sends several together.
 
 #![dialect(Rust)]
 
+mod cache;
+mod choices;
 mod client;
+mod cluster;
 mod command;
 mod commands;
+mod connection;
 mod encode;
 mod error;
+mod found;
 mod from_value;
 mod ledger;
+mod monitor;
 mod options;
 mod parse;
+mod pipeline;
 mod pool;
 mod scan;
+mod scan_all;
+mod script;
+mod sentinel;
+mod slot;
+mod stream;
 mod subscriber;
+mod table;
 mod value;
 
+pub use cache::Cached;
+pub use choices::*;
 pub use client::Client;
-pub use command::{Argument, Command};
-pub use commands::Expiry;
+pub use cluster::Cluster;
+pub use command::{Argument, Arguments, Command, cmd};
+pub use commands::Commands;
+pub use connection::Connection;
 pub use encode::encode;
 pub use error::{Error, Result};
+pub use found::{Claimed, ClientInfo, Clients, Entry, Found, Info, Pending, PendingEntry, Slow, Ttl};
 pub use from_value::FromValue;
 pub use ledger::Ledger;
-pub use options::Options;
+pub use monitor::{Monitor, Monitored};
+pub use options::{Address, Options, Protocol};
 pub use parse::parse;
+pub use pipeline::{Pipeline, pipe};
 pub use pool::{Pool, Pooled};
 pub use scan::{Scan, Scanner};
+pub use scan_all::{Everything, Scans};
+pub use script::{Lock, Script};
+pub use sentinel::Sentinel;
+pub use slot::slot;
 pub use subscriber::{Message, Subscriber};
 pub use value::Value;
