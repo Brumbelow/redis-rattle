@@ -125,7 +125,8 @@ let counts = join_all(vec![shared.incr("a"), shared.incr("b"), shared.incr("c")]
 ```
 
 It refuses commands that others would notice, such as `SELECT`, `WATCH` and `BLPOP`. If the connection fails, the next
-command makes a new one. [examples/together.rt](examples/together.rt) has more.
+command makes a new one. `SharedCluster` is the same for a cluster, with one connection to each node.
+[examples/together.rt](examples/together.rt) has more.
 
 ## TLS
 
