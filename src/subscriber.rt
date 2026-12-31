@@ -3,12 +3,13 @@
 #![dialect(Rust)]
 
 use crate::client::Client;
-use crate::command::{Argument, Command};
+use crate::command::{Argument, cmd};
 use crate::error::{Error, Result};
 use crate::from_value::FromValue;
 use crate::options::Options;
 use crate::value::Value;
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
+use std::io::ErrorKind;
 use std::time::Duration;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -22,37 +23,66 @@ pub struct Message {
 /// A connection that only receives messages.
 pub struct Subscriber {
     client: Client,
-    timeout: Option<Duration>,
-    /// Messages that came while a subscription was being confirmed.
+    options: Options,
+    channels: BTreeSet<Vec<u8>>,
+    patterns: BTreeSet<Vec<u8>>,
+    shard_channels: BTreeSet<Vec<u8>>,
+    /// Messages that came while something else was awaited.
     early: VecDeque<Message>,
 }
 
 enum News {
     Message(Message),
-    Confirmed,
+    /// The kind of change, and its channel or pattern.
+    Changed(String, Vec<u8>),
+    Pong,
     Other,
 }
 
 impl Subscriber {
+    pub fn open(url: &str) -> Result<Subscriber> {
+        Subscriber::connect(&Options::parse(url)?)
+    }
+
     pub fn connect(options: &Options) -> Result<Subscriber> {
-        Ok(Subscriber { client: Client::connect(options)?, timeout: options.timeout, early: VecDeque::new() })
+        Ok(Subscriber {
+            client: Client::connect(options)?,
+            options: options.clone(),
+            channels: BTreeSet::new(),
+            patterns: BTreeSet::new(),
+            shard_channels: BTreeSet::new(),
+            early: VecDeque::new(),
+        })
     }
 
     pub fn subscribe<K: Argument>(&mut self, channels: &[K]) -> Result<()> {
-        self.change("SUBSCRIBE", channels)
+        self.change("SUBSCRIBE", &words(channels))
     }
 
     /// Subscribes to every channel that matches a pattern such as `news.*`.
-    pub fn subscribe_matching<K: Argument>(&mut self, patterns: &[K]) -> Result<()> {
-        self.change("PSUBSCRIBE", patterns)
+    pub fn psubscribe<K: Argument>(&mut self, patterns: &[K]) -> Result<()> {
+        self.change("PSUBSCRIBE", &words(patterns))
     }
 
+    /// Subscribes to channels that `spublish` publishes to. In a cluster they have to be in this node's slots.
+    pub fn ssubscribe<K: Argument>(&mut self, channels: &[K]) -> Result<()> {
+        self.change("SSUBSCRIBE", &words(channels))
+    }
+
+    /// Given no channels, it unsubscribes from all. The other two are the same.
     pub fn unsubscribe<K: Argument>(&mut self, channels: &[K]) -> Result<()> {
-        self.change("UNSUBSCRIBE", channels)
+        let all = self.channels.iter().cloned().collect();
+        self.change("UNSUBSCRIBE", &if channels.is_empty() { all } else { words(channels) })
     }
 
-    pub fn unsubscribe_matching<K: Argument>(&mut self, patterns: &[K]) -> Result<()> {
-        self.change("PUNSUBSCRIBE", patterns)
+    pub fn punsubscribe<K: Argument>(&mut self, patterns: &[K]) -> Result<()> {
+        let all = self.patterns.iter().cloned().collect();
+        self.change("PUNSUBSCRIBE", &if patterns.is_empty() { all } else { words(patterns) })
+    }
+
+    pub fn sunsubscribe<K: Argument>(&mut self, channels: &[K]) -> Result<()> {
+        let all = self.shard_channels.iter().cloned().collect();
+        self.change("SUNSUBSCRIBE", &if channels.is_empty() { all } else { words(channels) })
     }
 
     /// The next message. It waits for ever.
@@ -69,40 +99,102 @@ impl Subscriber {
         self.receive(Some(time))
     }
 
+    /// Finds out whether the server is still there.
+    pub fn ping(&mut self) -> Result<()> {
+        self.client.announce(&cmd("PING"))?;
+        loop {
+            match self.awaited()? {
+                News::Pong => return Ok(()),
+                News::Message(message) => self.early.push_back(message),
+                News::Changed(kind, name) => self.note(&kind, name),
+                News::Other => {}
+            }
+        }
+    }
+
+    /// Connects again after a failure, with the same subscriptions. Messages from in between are lost.
+    pub fn reconnect(&mut self) -> Result<()> {
+        self.client = Client::connect(&self.options)?;
+        let kinds = [
+            ("SUBSCRIBE", std::mem::take(&mut self.channels)),
+            ("PSUBSCRIBE", std::mem::take(&mut self.patterns)),
+            ("SSUBSCRIBE", std::mem::take(&mut self.shard_channels)),
+        ];
+        for (name, channels) in kinds {
+            self.change(name, &channels.into_iter().collect())?;
+        }
+        Ok(())
+    }
+
     fn receive(&mut self, timeout: Option<Duration>) -> Result<Option<Message>> {
         if let Some(message) = self.early.pop_front() {
             return Ok(Some(message));
         }
-        while let Some(items) = self.client.next_push(timeout)? {
-            if let News::Message(message) = read(items)? {
-                return Ok(Some(message));
+        while let Some(value) = self.client.next_value(timeout)? {
+            match read(value)? {
+                News::Message(message) => return Ok(Some(message)),
+                // A cluster ends a subscription by itself when the channel's slot moves.
+                News::Changed(kind, name) => self.note(&kind, name),
+                News::Pong | News::Other => {}
             }
         }
         Ok(None)
     }
 
     // Redis confirms each channel by itself.
-    fn change<K: Argument>(&mut self, name: &str, channels: &[K]) -> Result<()> {
+    fn change(&mut self, name: &str, channels: &Vec<Vec<u8>>) -> Result<()> {
         if channels.is_empty() {
             return Ok(());
         }
-        self.client.announce(&Command::new(name).args(channels))?;
+        self.client.announce(&cmd(name).args(channels))?;
         let mut confirmed = 0;
         while confirmed < channels.len() {
-            match self.client.next_push(self.timeout)? {
-                Some(items) => match read(items)? {
-                    News::Message(message) => self.early.push_back(message),
-                    News::Confirmed => confirmed += 1,
-                    News::Other => {}
-                },
-                None => return Err(Error::Io(std::io::ErrorKind::TimedOut.into())),
+            match self.awaited()? {
+                News::Message(message) => self.early.push_back(message),
+                News::Changed(kind, channel) => {
+                    if kind.eq_ignore_ascii_case(name) {
+                        confirmed += 1;
+                    }
+                    self.note(&kind, channel);
+                }
+                News::Pong | News::Other => {}
             }
         }
         Ok(())
     }
+
+    fn awaited(&mut self) -> Result<News> {
+        match self.client.next_value(self.options.timeout)? {
+            Some(value) => read(value),
+            None => {
+                self.client.close();
+                Err(Error::Io(ErrorKind::TimedOut.into()))
+            }
+        }
+    }
+
+    fn note(&mut self, kind: &str, name: Vec<u8>) {
+        match kind {
+            "subscribe" => self.channels.insert(name),
+            "psubscribe" => self.patterns.insert(name),
+            "ssubscribe" => self.shard_channels.insert(name),
+            "unsubscribe" => self.channels.remove(&name),
+            "punsubscribe" => self.patterns.remove(&name),
+            _ => self.shard_channels.remove(&name),
+        };
+    }
 }
 
-fn read(items: Vec<Value>) -> Result<News> {
+fn words<K: Argument>(channels: &[K]) -> Vec<Vec<u8>> {
+    channels.iter().map(|channel| channel.to_argument()).collect()
+}
+
+fn read(value: Value) -> Result<News> {
+    let items = match value {
+        Value::Push(items) | Value::Array(items) => items,
+        Value::Status(text) if text == "PONG" => return Ok(News::Pong),
+        _ => return Err(Error::Protocol("a reply to no command")),
+    };
     let mut items = items.into_iter();
     let kind = match items.next() {
         Some(kind) => String::from_value(kind)?,
@@ -113,9 +205,15 @@ fn read(items: Vec<Value>) -> Result<News> {
         None => Err(Error::Protocol("a short push")),
     };
     match kind.as_str() {
-        "message" => Ok(News::Message(Message { pattern: None, channel: field()?, payload: field()? })),
+        "message" | "smessage" => {
+            Ok(News::Message(Message { pattern: None, channel: field()?, payload: field()? }))
+        }
         "pmessage" => Ok(News::Message(Message { pattern: Some(field()?), channel: field()?, payload: field()? })),
-        "subscribe" | "psubscribe" | "unsubscribe" | "punsubscribe" => Ok(News::Confirmed),
+        "subscribe" | "psubscribe" | "ssubscribe" | "unsubscribe" | "punsubscribe" | "sunsubscribe" => {
+            let name = field()?;
+            Ok(News::Changed(kind, name))
+        }
+        "pong" => Ok(News::Pong),
         _ => Ok(News::Other),
     }
 }
