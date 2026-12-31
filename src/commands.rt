@@ -1,0 +1,233 @@
+//! The common commands. `Client::query` sends any other.
+
+#![dialect(Rust)]
+
+use crate::client::Client;
+use crate::command::{Argument, Command};
+use crate::error::Result;
+use crate::value::Value;
+use std::time::Duration;
+
+/// When a key that is set goes away.
+#[derive(Clone, Copy)]
+pub enum Expiry {
+    Never,
+    After(Duration),
+    /// When it would have before.
+    Unchanged,
+}
+
+fn milliseconds(time: Duration) -> u64 {
+    // Redis refuses 0, and a shorter time than asked for would be wrong.
+    (time.as_micros().div_ceil(1000) as u64).max(1)
+}
+
+impl Client {
+    pub fn ping(&mut self) -> Result<()> {
+        self.query(&Command::new("PING"))
+    }
+
+    pub fn get<K: Argument>(&mut self, key: K) -> Result<Option<Vec<u8>>> {
+        self.query(&Command::new("GET").arg(key))
+    }
+
+    pub fn set<K: Argument, V: Argument>(&mut self, key: K, value: V) -> Result<()> {
+        self.set_with(key, value, Expiry::Never)
+    }
+
+    pub fn set_with<K: Argument, V: Argument>(
+        &mut self,
+        key: K,
+        value: V,
+        expiry: Expiry,
+    ) -> Result<()> {
+        self.query(&with_expiry(Command::new("SET").arg(key).arg(value), expiry))
+    }
+
+    /// Sets the key only if it doesn't exist, and says whether it did so.
+    pub fn set_new<K: Argument, V: Argument>(
+        &mut self,
+        key: K,
+        value: V,
+        expiry: Expiry,
+    ) -> Result<bool> {
+        let command = with_expiry(Command::new("SET").arg(key).arg(value).arg("NX"), expiry);
+        let reply: Option<Value> = self.query(&command)?;
+        Ok(reply.is_some())
+    }
+
+    /// The values in the order of their keys.
+    pub fn get_many<K: Argument>(&mut self, keys: &[K]) -> Result<Vec<Option<Vec<u8>>>> {
+        self.query(&Command::new("MGET").args(keys))
+    }
+
+    /// How many of the keys there were.
+    pub fn delete<K: Argument>(&mut self, keys: &[K]) -> Result<i64> {
+        self.query(&Command::new("DEL").args(keys))
+    }
+
+    pub fn exists<K: Argument>(&mut self, key: K) -> Result<bool> {
+        self.query(&Command::new("EXISTS").arg(key))
+    }
+
+    /// Whether the key exists.
+    pub fn expire<K: Argument>(&mut self, key: K, time: Duration) -> Result<bool> {
+        self.query(&Command::new("PEXPIRE").arg(key).arg(milliseconds(time)))
+    }
+
+    /// The time that is left, or None if the key doesn't exist or never expires.
+    pub fn time_to_live<K: Argument>(&mut self, key: K) -> Result<Option<Duration>> {
+        let left: i64 = self.query(&Command::new("PTTL").arg(key))?;
+        Ok(u64::try_from(left).ok().map(Duration::from_millis))
+    }
+
+    pub fn increment<K: Argument>(&mut self, key: K, by: i64) -> Result<i64> {
+        self.query(&Command::new("INCRBY").arg(key).arg(by))
+    }
+
+    /// The keys that match a pattern such as `user:*`. Redis finds them in steps, so one that is added or removed
+    /// meanwhile may be missed, and one may come twice.
+    pub fn keys(&mut self, pattern: &str) -> Result<Vec<Vec<u8>>> {
+        let mut keys = Vec::new();
+        let mut cursor = String::from("0");
+        loop {
+            let command = Command::new("SCAN").arg(&cursor).arg("MATCH").arg(pattern).arg("COUNT").arg("1000");
+            let (next, found): (String, Vec<Vec<u8>>) = self.query(&command)?;
+            keys.extend(found);
+            if next == "0" {
+                return Ok(keys);
+            }
+            cursor = next;
+        }
+    }
+
+    // ---- Hashes
+
+    pub fn hash_get<K: Argument, F: Argument>(
+        &mut self,
+        key: K,
+        field: F,
+    ) -> Result<Option<Vec<u8>>> {
+        self.query(&Command::new("HGET").arg(key).arg(field))
+    }
+
+    /// How many of the fields are new.
+    pub fn hash_set<K: Argument, F: Argument, V: Argument>(
+        &mut self,
+        key: K,
+        fields: &[(F, V)],
+    ) -> Result<i64> {
+        let mut command = Command::new("HSET").arg(key);
+        for (field, value) in fields {
+            command = command.arg(field).arg(value);
+        }
+        self.query(&command)
+    }
+
+    pub fn hash_all<K: Argument>(&mut self, key: K) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        self.query(&Command::new("HGETALL").arg(key))
+    }
+
+    pub fn hash_delete<K: Argument, F: Argument>(&mut self, key: K, fields: &[F]) -> Result<i64> {
+        self.query(&Command::new("HDEL").arg(key).args(fields))
+    }
+
+    // ---- Lists
+
+    /// The list's new length.
+    pub fn push_front<K: Argument, V: Argument>(&mut self, key: K, values: &[V]) -> Result<i64> {
+        self.query(&Command::new("LPUSH").arg(key).args(values))
+    }
+
+    /// The list's new length.
+    pub fn push_back<K: Argument, V: Argument>(&mut self, key: K, values: &[V]) -> Result<i64> {
+        self.query(&Command::new("RPUSH").arg(key).args(values))
+    }
+
+    pub fn pop_front<K: Argument>(&mut self, key: K) -> Result<Option<Vec<u8>>> {
+        self.query(&Command::new("LPOP").arg(key))
+    }
+
+    pub fn pop_back<K: Argument>(&mut self, key: K) -> Result<Option<Vec<u8>>> {
+        self.query(&Command::new("RPOP").arg(key))
+    }
+
+    /// The items from `first` to `last`, both included. A negative index counts from the end.
+    pub fn range<K: Argument>(&mut self, key: K, first: i64, last: i64) -> Result<Vec<Vec<u8>>> {
+        self.query(&Command::new("LRANGE").arg(key).arg(first).arg(last))
+    }
+
+    // ---- Sets
+
+    /// How many of the members are new.
+    pub fn set_add<K: Argument, V: Argument>(&mut self, key: K, members: &[V]) -> Result<i64> {
+        self.query(&Command::new("SADD").arg(key).args(members))
+    }
+
+    pub fn set_remove<K: Argument, V: Argument>(&mut self, key: K, members: &[V]) -> Result<i64> {
+        self.query(&Command::new("SREM").arg(key).args(members))
+    }
+
+    pub fn set_members<K: Argument>(&mut self, key: K) -> Result<Vec<Vec<u8>>> {
+        self.query(&Command::new("SMEMBERS").arg(key))
+    }
+
+    pub fn set_has<K: Argument, V: Argument>(&mut self, key: K, member: V) -> Result<bool> {
+        self.query(&Command::new("SISMEMBER").arg(key).arg(member))
+    }
+
+    // ---- Sorted sets
+
+    /// Whether the member is new.
+    pub fn rank_add<K: Argument, V: Argument>(
+        &mut self,
+        key: K,
+        member: V,
+        score: f64,
+    ) -> Result<bool> {
+        self.query(&Command::new("ZADD").arg(key).arg(score).arg(member))
+    }
+
+    pub fn rank_score<K: Argument, V: Argument>(
+        &mut self,
+        key: K,
+        member: V,
+    ) -> Result<Option<f64>> {
+        self.query(&Command::new("ZSCORE").arg(key).arg(member))
+    }
+
+    /// The members from place `first` to `last` with their scores, lowest first.
+    pub fn rank_range<K: Argument>(
+        &mut self,
+        key: K,
+        first: i64,
+        last: i64,
+    ) -> Result<Vec<(Vec<u8>, f64)>> {
+        self.query(&Command::new("ZRANGE").arg(key).arg(first).arg(last).arg("WITHSCORES"))
+    }
+
+    // ---- Others
+
+    /// How many subscribers got the message.
+    pub fn publish<K: Argument, V: Argument>(&mut self, channel: K, message: V) -> Result<i64> {
+        self.query(&Command::new("PUBLISH").arg(channel).arg(message))
+    }
+
+    /// Runs a Lua script.
+    pub fn eval<K: Argument, V: Argument>(&mut self, script: &str, keys: &[K], arguments: &[V]) -> Result<Value> {
+        self.command(&Command::new("EVAL").arg(script).arg(keys.len()).args(keys).args(arguments))
+    }
+
+    /// Makes the next `transaction` run only if these keys don't change before it.
+    pub fn watch<K: Argument>(&mut self, keys: &[K]) -> Result<()> {
+        self.query(&Command::new("WATCH").args(keys))
+    }
+}
+
+fn with_expiry(command: Command, expiry: Expiry) -> Command {
+    match expiry {
+        Expiry::Never => command,
+        Expiry::After(time) => command.arg("PX").arg(milliseconds(time)),
+        Expiry::Unchanged => command.arg("KEEPTTL"),
+    }
+}
