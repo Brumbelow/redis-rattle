@@ -1,0 +1,87 @@
+//! Which command the next reply belongs to.
+
+#![dialect(Rattle)]
+
+/// Redis answers in order, so replies are matched to commands by counting. A closed ledger never opens again.
+#[derive(Drop)]
+pub struct Ledger {
+    sent: u64,
+    answered: u64,
+    is_open: bool,
+    ghost in_order: { answered ≤ sent },
+}
+
+impl Ledger {
+    #[total]
+    pub fn new() -> Ledger
+        ensures { (result.sent ≡ 0) × (result.answered ≡ 0) × (result.is_open ≡ true) }
+    {
+        Ledger { sent: 0, answered: 0, is_open: true }
+    }
+
+    /// Records commands that are about to be sent, and gives the number of the first. It refuses unless every
+    /// earlier command has its reply.
+    #[total]
+    pub fn send(&mut self, count: u64) -> Option<u64>
+        ensures refused {
+            result ≡ None → self.new ≡ self.old
+        }
+        ensures numbered {
+            (first : ℕ) → result ≡ Some first
+            → (self.old.is_open ≡ true) × (self.old.answered ≡ self.old.sent) × (first ≡ self.old.sent)
+              × (self.new.sent ≡ self.old.sent + count) × (self.new.answered ≡ first)
+              × (self.new.is_open ≡ true)
+        }
+    {
+        if !self.is_open || self.answered != self.sent || count > u64::MAX - self.sent {
+            return None;
+        }
+        let first = self.sent;
+        self.sent += count;
+        Some(first)
+    }
+
+    /// The number of the command that the next reply answers, if one is waiting.
+    #[total]
+    pub fn receive(&mut self) -> Option<u64>
+        ensures refused {
+            result ≡ None → self.new ≡ self.old
+        }
+        ensures numbered {
+            (number : ℕ) → result ≡ Some number
+            → (self.old.is_open ≡ true) × (number ≡ self.old.answered) × (number < self.old.sent)
+              × (self.new.answered ≡ number + 1) × (self.new.sent ≡ self.old.sent)
+              × (self.new.is_open ≡ true)
+        }
+    {
+        if !self.is_open || self.answered >= self.sent {
+            return None;
+        }
+        let number = self.answered;
+        self.answered += 1;
+        Some(number)
+    }
+
+    /// Whether another caller may use the connection: it is open, and every command has its reply.
+    #[total]
+    pub fn is_idle(&self) -> bool
+        ensures { result ≡ true ↔ (self.now.is_open ≡ true) × (self.now.answered ≡ self.now.sent) }
+    {
+        self.is_open && self.answered == self.sent
+    }
+
+    #[total]
+    pub fn is_open(&self) -> bool
+        ensures { result ≡ self.now.is_open }
+    {
+        self.is_open
+    }
+
+    /// After a failure no later reply can be trusted.
+    #[total]
+    pub fn close(&mut self)
+        ensures { self.new.is_open ≡ false }
+    {
+        self.is_open = false;
+    }
+}
