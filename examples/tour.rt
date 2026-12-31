@@ -2,7 +2,7 @@
 
 #![dialect(Rust)]
 
-use redis::{Client, Command, Error, Expiry, Options, Pool, Subscriber};
+use redis::{Client, Commands, Error, Expiry, Options, Pool, SetOptions, Subscriber, When, pipe};
 use std::time::Duration;
 
 fn main() {
@@ -17,32 +17,29 @@ fn tour(url: &str) -> redis::Result<()> {
     let options = Options::parse(url)?;
     let mut client = Client::connect(&options)?;
 
-    client.set_with("tour:greeting", "hello", Expiry::After(Duration::from_secs(60)))?;
-    let greeting: String = client.query(&Command::new("GET").arg("tour:greeting"))?;
-    println!("{greeting}, for {:?}", client.time_to_live("tour:greeting")?.is_some());
+    let minute = SetOptions { when: When::Always, expiry: Expiry::After(Duration::from_secs(60)) };
+    client.set_with("tour:greeting", "hello", minute)?;
+    let greeting: Option<String> = client.get("tour:greeting")?;
+    println!("{greeting:?} expires: {:?}", client.ttl("tour:greeting")?);
 
-    client.delete(&["tour:count", "tour:user"])?;
-    let replies = client.pipeline(&[
-        Command::new("INCR").arg("tour:count"),
-        Command::new("INCR").arg("tour:count"),
-        Command::new("LPUSH").arg("tour:count").arg("not a list"),
-    ])?;
-    println!("{replies:?}");
+    client.del(&["tour:count", "tour:user"])?;
+    let (first, second): (i64, i64) = pipe().incr("tour:count").incr("tour:count").query(&mut client)?;
+    println!("counted {first}, {second}");
 
-    client.hash_set("tour:user", &[("name", "Ada"), ("born", "1815")])?;
-    for (field, value) in client.hash_all("tour:user")? {
-        println!("{} = {}", String::from_utf8_lossy(&field), String::from_utf8_lossy(&value));
+    client.hset("tour:user", &[("name", "Ada"), ("born", "1815")])?;
+    for (field, value) in client.hgetall::<Vec<(String, String)>, _>("tour:user")? {
+        println!("{field} = {value}");
     }
 
     // Counts up by hand, and only if nobody else did so meanwhile.
     client.watch(&["tour:count"])?;
-    let count: i64 = client.query(&Command::new("GET").arg("tour:count"))?;
-    match client.transaction(&[Command::new("SET").arg("tour:count").arg(count + 1)])? {
+    let count: i64 = client.get("tour:count")?.unwrap_or(0);
+    match pipe().set("tour:count", count + 1).transaction::<((),), _>(&mut client)? {
         Some(_) => println!("count is {}", count + 1),
         None => println!("somebody else changed it"),
     }
 
-    match client.increment("tour:greeting", 1) {
+    match client.incr("tour:greeting") {
         Err(Error::Redis(message)) => println!("refused: {message}"),
         other => println!("{other:?}"),
     }
@@ -54,6 +51,6 @@ fn tour(url: &str) -> redis::Result<()> {
     let message = subscriber.next()?;
     println!("{}: {}", String::from_utf8_lossy(&message.channel), String::from_utf8_lossy(&message.payload));
 
-    client.delete(&["tour:greeting", "tour:count", "tour:user"])?;
+    client.del(&["tour:greeting", "tour:count", "tour:user"])?;
     Ok(())
 }
