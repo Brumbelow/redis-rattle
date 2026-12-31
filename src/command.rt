@@ -1,0 +1,108 @@
+//! A command and its arguments.
+
+#![dialect(Rust)]
+
+/// Something that Redis can be given as an argument.
+pub trait Argument {
+    fn to_argument(&self) -> Vec<u8>;
+}
+
+impl Argument for &str {
+    fn to_argument(&self) -> Vec<u8> {
+        self.as_bytes().to_vec()
+    }
+}
+
+impl Argument for String {
+    fn to_argument(&self) -> Vec<u8> {
+        self.as_bytes().to_vec()
+    }
+}
+
+impl Argument for &[u8] {
+    fn to_argument(&self) -> Vec<u8> {
+        self.to_vec()
+    }
+}
+
+impl<const N: usize> Argument for [u8; N] {
+    fn to_argument(&self) -> Vec<u8> {
+        self.to_vec()
+    }
+}
+
+impl Argument for Vec<u8> {
+    fn to_argument(&self) -> Vec<u8> {
+        self.clone()
+    }
+}
+
+macro_rules! numbers {
+    ($($number:ty)*) => {$(
+        impl Argument for $number {
+            fn to_argument(&self) -> Vec<u8> {
+                self.to_string().into_bytes()
+            }
+        }
+    )*};
+}
+
+numbers!(i32 i64 u32 u64 usize f64);
+
+impl<T: Argument> Argument for &T {
+    fn to_argument(&self) -> Vec<u8> {
+        (**self).to_argument()
+    }
+}
+
+/// What a command does to its connection, besides its reply.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Effect {
+    Nothing,
+    /// The connection remembers it, so nobody else may be given the connection afterwards.
+    Remembered,
+    /// It isn't answered by exactly one reply, or it changes the protocol.
+    Unanswered,
+}
+
+#[derive(Clone, Debug)]
+pub struct Command {
+    pub(crate) arguments: Vec<Vec<u8>>,
+}
+
+impl Command {
+    pub fn new(name: &str) -> Command {
+        Command { arguments: vec![name.to_argument()] }
+    }
+
+    pub fn arg<T: Argument>(mut self, argument: T) -> Command {
+        self.arguments.push(argument.to_argument());
+        self
+    }
+
+    pub fn args<T: Argument>(mut self, arguments: &[T]) -> Command {
+        for argument in arguments {
+            self.arguments.push(argument.to_argument());
+        }
+        self
+    }
+
+    fn word(&self, index: usize) -> String {
+        match self.arguments.get(index) {
+            Some(word) => String::from_utf8_lossy(word).to_ascii_uppercase(),
+            None => String::new(),
+        }
+    }
+
+    pub(crate) fn effect(&self) -> Effect {
+        match self.word(0).as_str() {
+            "SUBSCRIBE" | "PSUBSCRIBE" | "SSUBSCRIBE" | "UNSUBSCRIBE" | "PUNSUBSCRIBE" | "SUNSUBSCRIBE" | "MONITOR"
+            | "HELLO" | "RESET" | "QUIT" | "SYNC" | "PSYNC" => Effect::Unanswered,
+            "CLIENT" if self.word(1) == "REPLY" => Effect::Unanswered,
+            "CLIENT" | "SELECT" | "AUTH" | "MULTI" | "EXEC" | "DISCARD" | "WATCH" | "UNWATCH" | "READONLY"
+            | "READWRITE" | "ASKING" => Effect::Remembered,
+            "SCRIPT" if self.word(1) == "DEBUG" => Effect::Remembered,
+            _ => Effect::Nothing,
+        }
+    }
+}

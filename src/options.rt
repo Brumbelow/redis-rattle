@@ -1,0 +1,112 @@
+//! Where the server is and how to reach it.
+
+#![dialect(Rust)]
+
+use crate::error::{Error, Result};
+use std::time::Duration;
+
+#[derive(Clone)]
+pub struct Options {
+    /// A host and port, such as `localhost:6379`.
+    pub address: String,
+    pub user: Option<String>,
+    pub password: Option<String>,
+    pub database: u32,
+    /// How long to wait for the connection, and then for each read and write. None waits for ever.
+    pub timeout: Option<Duration>,
+    /// The longest reply to accept.
+    pub most_bytes: usize,
+}
+
+impl Options {
+    pub fn new(address: &str) -> Options {
+        Options {
+            address: address.to_string(),
+            user: None,
+            password: None,
+            database: 0,
+            timeout: Some(Duration::from_secs(5)),
+            most_bytes: 1 << 30,
+        }
+    }
+
+    /// Reads `redis://[[user]:password@]host[:port][/database]`.
+    pub fn parse(url: &str) -> Result<Options> {
+        let rest = match url.strip_prefix("redis://") {
+            Some(rest) => rest,
+            None if url.starts_with("rediss://") => return Err(Error::Address("TLS isn't supported")),
+            None => return Err(Error::Address("it has to start with redis://")),
+        };
+        let (login, place) = match rest.rsplit_once('@') {
+            Some((login, place)) => (Some(login), place),
+            None => (None, rest),
+        };
+        let (host, database) = match place.split_once('/') {
+            Some((host, database)) => (host, database),
+            None => (place, ""),
+        };
+        if host.is_empty() {
+            return Err(Error::Address("it has no host"));
+        }
+        let has_port = match host.rfind(':') {
+            Some(colon) => !host[colon..].contains(']'),
+            None => false,
+        };
+        let mut options = Options::new(host);
+        if !has_port {
+            options.address.push_str(":6379");
+        }
+        if !database.is_empty() {
+            options.database = match database.parse::<u32>() {
+                Ok(number) => number,
+                Err(_) => return Err(Error::Address("the database isn't a number")),
+            };
+        }
+        if let Some(login) = login {
+            let (user, password) = match login.split_once(':') {
+                Some(parts) => parts,
+                None => return Err(Error::Address("the password goes behind a colon")),
+            };
+            if !user.is_empty() {
+                options.user = Some(unescape(user)?);
+            }
+            options.password = Some(unescape(password)?);
+        }
+        Ok(options)
+    }
+}
+
+/// Undoes a URL's `%40`.
+fn unescape(text: &str) -> Result<String> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'%' {
+            out.push(bytes[i]);
+            i += 1;
+            continue;
+        }
+        if bytes.len() - i < 3 {
+            return Err(Error::Address("a bad % escape"));
+        }
+        match (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+            (Some(high), Some(low)) => out.push(high * 16 + low),
+            _ => return Err(Error::Address("a bad % escape")),
+        }
+        i += 3;
+    }
+    match String::from_utf8(out) {
+        Ok(text) => Ok(text),
+        Err(_) => Err(Error::Address("a login that isn't UTF-8")),
+    }
+}
+
+fn hex(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}

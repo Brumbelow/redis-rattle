@@ -1,0 +1,287 @@
+//! One connection.
+
+#![dialect(Rust)]
+
+use crate::command::{Command, Effect};
+use crate::encode::encode;
+use crate::error::{Error, Result};
+use crate::from_value::FromValue;
+use crate::ledger::Ledger;
+use crate::options::Options;
+use crate::parse::parse;
+use crate::scan::{Scan, Scanner};
+use crate::value::Value;
+use std::io::{ErrorKind, Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::time::Duration;
+
+const READ_SIZE: usize = 16 * 1024;
+
+/// One connection. After any failure but Redis's own errors it stays closed, since a late reply could otherwise be
+/// taken for the next command's. It never reconnects by itself: that would lose a `WATCH` or a `MULTI` in silence.
+pub struct Client {
+    stream: TcpStream,
+    ledger: Ledger,
+    scanner: Scanner,
+    /// Bytes that were read, from the start of the reply that `scanner` is in.
+    input: Vec<u8>,
+    most_bytes: usize,
+    is_plain: bool,
+}
+
+impl Client {
+    /// Connects to a URL such as `redis://localhost`.
+    pub fn open(url: &str) -> Result<Client> {
+        Client::connect(&Options::parse(url)?)
+    }
+
+    pub fn connect(options: &Options) -> Result<Client> {
+        let stream = reach(options)?;
+        stream.set_nodelay(true)?;
+        stream.set_read_timeout(options.timeout)?;
+        stream.set_write_timeout(options.timeout)?;
+        let mut client = Client {
+            stream,
+            ledger: Ledger::new(),
+            scanner: Scanner::new(),
+            input: Vec::new(),
+            most_bytes: options.most_bytes,
+            is_plain: true,
+        };
+        let mut hello = Command::new("HELLO").arg("3");
+        if let Some(password) = &options.password {
+            let user = match &options.user {
+                Some(user) => user.as_str(),
+                None => "default",
+            };
+            hello = hello.arg("AUTH").arg(user).arg(password);
+        }
+        let mut opening = vec![hello];
+        if options.database != 0 {
+            opening.push(Command::new("SELECT").arg(options.database));
+        }
+        for reply in client.exchange(&opening)? {
+            accept(reply)?;
+        }
+        Ok(client)
+    }
+
+    /// Sends one command and reads its reply as a `T`.
+    pub fn query<T: FromValue>(&mut self, command: &Command) -> Result<T> {
+        T::from_value(self.command(command)?)
+    }
+
+    pub fn command(&mut self, command: &Command) -> Result<Value> {
+        let mut replies = self.pipeline(std::slice::from_ref(command))?;
+        match replies.pop() {
+            Some(reply) => accept(reply),
+            None => Err(Error::Closed),
+        }
+    }
+
+    /// Sends the commands together. Each reply is in its command's place, and may be a `Value::Error`.
+    pub fn pipeline(&mut self, commands: &[Command]) -> Result<Vec<Value>> {
+        let mut is_plain = self.is_plain;
+        for command in commands {
+            match command.effect() {
+                Effect::Nothing => {}
+                Effect::Remembered => is_plain = false,
+                Effect::Unanswered => {
+                    return Err(Error::Refused("the command changes how the connection answers"));
+                }
+            }
+        }
+        self.is_plain = is_plain;
+        self.exchange(commands)
+    }
+
+    /// Runs the commands as one transaction. None means that a key under `watch` has changed, so nothing ran.
+    pub fn transaction(&mut self, commands: &[Command]) -> Result<Option<Vec<Value>>> {
+        let mut all = vec![Command::new("MULTI")];
+        for command in commands {
+            if command.effect() != Effect::Nothing {
+                return Err(Error::Refused("the command can't be part of a transaction"));
+            }
+            all.push(command.clone());
+        }
+        all.push(Command::new("EXEC"));
+        let was_plain = self.is_plain;
+        let mut replies = self.pipeline(&all)?;
+        let outcome = replies.pop();
+        // EXEC ends the transaction and every WATCH, whatever it answers.
+        self.is_plain = was_plain;
+        for reply in replies {
+            accept(reply)?;
+        }
+        match outcome {
+            Some(Value::Null) => Ok(None),
+            Some(Value::Array(results)) => Ok(Some(results)),
+            Some(other) => {
+                accept(other)?;
+                Err(Error::Type("a transaction's results"))
+            }
+            None => Err(Error::Closed),
+        }
+    }
+
+    /// Whether the next command can be sent.
+    pub fn is_open(&self) -> bool {
+        self.ledger.is_idle()
+    }
+
+    /// Whether another caller would find the connection as new: nothing waits, and nothing was changed on it.
+    pub(crate) fn is_as_new(&self) -> bool {
+        self.ledger.is_idle() && self.input.is_empty() && self.is_plain
+    }
+
+    /// Whether an idle connection is still up and silent. A server that has closed it leaves an end of file here.
+    pub(crate) fn is_quiet(&self) -> bool {
+        if self.stream.set_nonblocking(true).is_err() {
+            return false;
+        }
+        let is_quiet = match self.stream.peek(&mut [0; 1]) {
+            Ok(_) => false,
+            Err(error) => error.kind() == ErrorKind::WouldBlock,
+        };
+        self.stream.set_nonblocking(false).is_ok() && is_quiet
+    }
+
+    fn exchange(&mut self, commands: &[Command]) -> Result<Vec<Value>> {
+        let first = match self.ledger.send(commands.len() as u64) {
+            Some(first) => first,
+            None => return Err(Error::Closed),
+        };
+        let outcome = self.exchange_from(first, commands);
+        if outcome.is_err() {
+            self.close();
+        }
+        outcome
+    }
+
+    fn exchange_from(&mut self, first: u64, commands: &[Command]) -> Result<Vec<Value>> {
+        self.write(commands)?;
+        let mut replies = Vec::new();
+        while replies.len() < commands.len() {
+            let value = self.read_value()?;
+            if let Value::Push(_) = value {
+                // It answers no command.
+                continue;
+            }
+            if self.ledger.receive() != Some(first + replies.len() as u64) {
+                return Err(Error::Protocol("a reply to no command"));
+            }
+            replies.push(value);
+        }
+        Ok(replies)
+    }
+
+    /// Sends commands whose answers are pushes, so that no reply is due.
+    pub(crate) fn announce(&mut self, command: &Command) -> Result<()> {
+        if !self.ledger.is_idle() {
+            return Err(Error::Closed);
+        }
+        self.is_plain = false;
+        let outcome = self.write(std::slice::from_ref(command));
+        if outcome.is_err() {
+            self.close();
+        }
+        outcome
+    }
+
+    /// The next push, or None if the time runs out first. What has arrived of it is kept.
+    pub(crate) fn next_push(&mut self, timeout: Option<Duration>) -> Result<Option<Vec<Value>>> {
+        if !self.ledger.is_idle() {
+            return Err(Error::Closed);
+        }
+        self.stream.set_read_timeout(timeout)?;
+        match self.read_value() {
+            Ok(Value::Push(items)) => Ok(Some(items)),
+            Ok(Value::Error(message)) => Err(Error::Redis(message)),
+            Ok(_) => {
+                self.close();
+                Err(Error::Protocol("a reply to no command"))
+            }
+            Err(Error::Io(error)) if is_timeout(error.kind()) => Ok(None),
+            Err(error) => {
+                self.close();
+                Err(error)
+            }
+        }
+    }
+
+    fn write(&mut self, commands: &[Command]) -> Result<()> {
+        let mut out = Vec::new();
+        for command in commands {
+            encode(&mut out, &command.arguments);
+        }
+        self.stream.write_all(&out)?;
+        Ok(())
+    }
+
+    fn read_value(&mut self) -> Result<Value> {
+        loop {
+            match self.scanner.scan(&self.input) {
+                Scan::Whole(size) => {
+                    let value = parse(&self.input[..size])?;
+                    self.input.drain(..size);
+                    self.scanner = Scanner::new();
+                    return Ok(value);
+                }
+                Scan::Invalid => return Err(Error::Protocol("not RESP3")),
+                Scan::More => {}
+            }
+            if self.input.len() > self.most_bytes {
+                return Err(Error::Protocol("a reply over the limit"));
+            }
+            self.read_more()?;
+        }
+    }
+
+    fn read_more(&mut self) -> Result<()> {
+        let mut buffer = [0; READ_SIZE];
+        loop {
+            match self.stream.read(&mut buffer) {
+                Ok(0) => return Err(Error::Io(ErrorKind::UnexpectedEof.into())),
+                Ok(count) => {
+                    self.input.extend_from_slice(&buffer[..count]);
+                    return Ok(());
+                }
+                Err(error) if error.kind() == ErrorKind::Interrupted => {}
+                Err(error) => return Err(Error::Io(error)),
+            }
+        }
+    }
+
+    fn close(&mut self) {
+        self.ledger.close();
+        let _ = self.stream.shutdown(std::net::Shutdown::Both);
+    }
+}
+
+fn is_timeout(kind: ErrorKind) -> bool {
+    kind == ErrorKind::WouldBlock || kind == ErrorKind::TimedOut
+}
+
+/// Tries each of the host's addresses in turn.
+fn reach(options: &Options) -> Result<TcpStream> {
+    let timeout = match options.timeout {
+        Some(timeout) => timeout,
+        None => return Ok(TcpStream::connect(options.address.as_str())?),
+    };
+    let mut last = Error::Address("the host has no address");
+    for address in options.address.as_str().to_socket_addrs()? {
+        match TcpStream::connect_timeout(&address, timeout) {
+            Ok(stream) => return Ok(stream),
+            Err(error) => last = Error::Io(error),
+        }
+    }
+    Err(last)
+}
+
+fn accept(reply: Value) -> Result<Value> {
+    match reply {
+        Value::Error(message) => Err(Error::Redis(message)),
+        Value::Attributed(facts, value) => Ok(Value::Attributed(facts, Box::new(accept(*value)?))),
+        reply => Ok(reply),
+    }
+}
