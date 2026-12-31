@@ -1,0 +1,46 @@
+//! Many things at once on one thread. Give it a URL, or it uses redis://localhost.
+
+#![dialect(Rust)]
+
+use redis::Options;
+use redis::asynchronous::{Client, Pool, Subscriber, block_on, join_all, timeout};
+use std::time::Duration;
+
+const SECOND: Duration = Duration::from_secs(1);
+
+fn main() {
+    let url = std::env::args().nth(1).unwrap_or_else(|| "redis://localhost".to_string());
+    if let Err(error) = block_on(together(&url)) {
+        eprintln!("{error}");
+        std::process::exit(1);
+    }
+}
+
+async fn together(url: &str) -> redis::Result<()> {
+    let options = Options::parse(url)?;
+    let mut client = Client::connect(&options).await?;
+    client.del(&["together:count"]).await?;
+
+    // Twenty callers share four connections.
+    let pool = Pool::new(options.clone(), 4);
+    let counts = join_all((0..20).map(|_| count(&pool)).collect()).await;
+    let highest = counts.into_iter().collect::<redis::Result<Vec<i64>>>()?.into_iter().max();
+    println!("counted to {highest:?}");
+
+    // Nothing comes, so this gives up. Its connection is closed then, and the others go on.
+    let mut waiting = Client::connect(&options).await?;
+    let word = timeout(SECOND / 10, waiting.blpop::<String, String, _>(&["together:nothing"], 0.0)).await;
+    println!("something came: {}, still open: {}", word.is_some(), waiting.is_open());
+
+    let mut subscriber = Subscriber::connect(&options).await?;
+    subscriber.subscribe(&["together:news"]).await?;
+    client.publish("together:news", "it works").await?;
+    println!("{}", String::from_utf8_lossy(&subscriber.next().await?.payload));
+
+    client.del(&["together:count"]).await?;
+    Ok(())
+}
+
+async fn count(pool: &Pool) -> redis::Result<i64> {
+    pool.get(SECOND).await?.incr("together:count").await
+}
