@@ -25,8 +25,37 @@ let (a, b): (i64, i64) = pipe().incr("a").incrby("b", 5).query(&mut client)?;
 - `Subscriber` receives published messages, and `Monitor` sees every command.
 - `Script` and `Lock` are for Lua scripts and locks, and `scan_all` goes through all keys, fields or members.
 - `Cached` remembers replies until the server says that their keys have changed.
+- `Debugger` steps through a Lua script on the server, with breakpoints and the values of its variables.
 
 [examples/tour.rt](examples/tour.rt) uses some of them.
+
+## Async
+
+`redis::asynchronous` has the same client for async code, with the same names. Its commands need no trait, and only the
+debugger is missing there.
+
+```rust
+use redis::asynchronous::{Client, block_on, join_all};
+
+async fn count(name: &str) -> redis::Result<i64> {
+    let mut client = Client::open("redis://localhost").await?;
+    client.incr(name).await
+}
+
+let counts = block_on(join_all(vec![count("a"), count("b"), count("c")]));
+```
+
+[examples/together.rt](examples/together.rt) is a longer one.
+
+Any executor can run its futures. The library has a small one of its own: `block_on`, `join_all`, `timeout` and `sleep`.
+A thread that the library starts waits for all sockets, and each new connection takes a thread until it is made.
+
+A future can be dropped at any time. If its command was already on the way, that connection is closed, so its reply
+can't reach anybody else. Commands take turns on a connection, so tasks that run at the same time need one each, or a
+`Pool`.
+
+A function for any kind of connection takes a `&mut C` with `C: redis::asynchronous::Connection`. It can `query` with
+`cmd`, or with a pipeline, which has every command as a method.
 
 ## TLS
 
@@ -87,11 +116,6 @@ A program with `redis_tls` contains C: OpenSSL, and [tls/src/openssl.c](tls/src/
 covers only the Rattle code and not the executable, and takes on trust that the C is safe. The build lists each such
 function in `build/NAME.axioms`. That C never touches a socket and gives out no pointers.
 
-## Missing
-
-- Async.
-- The debugger of Lua scripts.
-
 ## Build
 
 It needs x86-64 Linux and a bootstrapped checkout of Rattle. `RATTLE` is that checkout's `rattle` folder.
@@ -106,10 +130,14 @@ RATTLE=../rattle/rattle tests/run.sh               # runs the checks
 `--tls` needs a C compiler and OpenSSL 3 with its headers, which are `libssl-dev` on Ubuntu.
 
 The first build also proves Rattle's own library, which takes about 5 minutes and 10 GB of memory. Later ones take
-about 5 minutes for this library. `--unproved` leaves the proofs out, and takes seconds.
+about 8 minutes for this library. `--unproved` leaves the proofs out, and takes seconds.
 
 `tests/run.sh` checks the client against a small stand-in for Redis that can also misbehave. If there is a
 `redis-server`, or `REDIS_SERVER` names one, it also runs every command in RESP3 and RESP2, moves a slot of a cluster
-that is in use, fails over with and without Sentinel, and uses TLS with right and wrong certificates. Those servers are
-its own, on ports from 17000 on. They load the modules in `REDIS_MODULES`, or else `/usr/lib/redis/modules`, if there
-are any. It passes with Redis 7.0.15 and 8.12.2.
+that is in use, fails over with and without Sentinel, drops async commands at random moments, and uses TLS with right
+and wrong certificates. Those servers are its own, on ports from 17000 on. They load the modules in `REDIS_MODULES`, or
+else `/usr/lib/redis/modules`, if there are any. It passes with Redis 7.0.15 and 8.12.2.
+
+## License
+
+[MIT](LICENSE)
