@@ -1,0 +1,140 @@
+//! The socket below a connection.
+
+#![dialect(Rust)]
+
+use crate::error::{Error, Result};
+use crate::options::{Address, Options};
+use std::io::{self, ErrorKind, Read, Write};
+use std::net::{Shutdown, TcpStream, ToSocketAddrs};
+use std::os::fd::AsRawFd;
+use std::os::unix::net::UnixStream;
+use std::time::Duration;
+
+const READ_SIZE: usize = 16 * 1024;
+
+pub(crate) enum Plain {
+    Tcp(TcpStream),
+    Unix(UnixStream),
+}
+
+/// For what is the same for each kind of socket.
+macro_rules! either {
+    ($plain:expr, $inner:ident => $does:expr) => {
+        match $plain {
+            Plain::Tcp($inner) => $does,
+            Plain::Unix($inner) => $does,
+        }
+    };
+}
+
+impl Plain {
+    pub(crate) fn connect(address: &Address, timeout: Option<Duration>) -> Result<Plain> {
+        match address {
+            Address::Tcp(address) => {
+                let stream = reach(address, timeout)?;
+                stream.set_nodelay(true)?;
+                Ok(Plain::Tcp(stream))
+            }
+            Address::Unix(path) => Ok(Plain::Unix(UnixStream::connect(path.as_str())?)),
+        }
+    }
+
+    pub(crate) fn set_nonblocking(&self, is_on: bool) -> io::Result<()> {
+        either!(self, inner => inner.set_nonblocking(is_on))
+    }
+
+    pub(crate) fn descriptor(&self) -> i32 {
+        either!(self, inner => inner.as_raw_fd())
+    }
+
+    pub(crate) fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        either!(self, inner => inner.write(bytes))
+    }
+
+    /// Adds what it reads to `input`, and says how much that was: 0 at the end.
+    pub(crate) fn receive(&mut self, input: &mut Vec<u8>) -> io::Result<usize> {
+        let mut buffer = [0; READ_SIZE];
+        loop {
+            match either!(self, inner => inner.read(&mut buffer)) {
+                Ok(count) => {
+                    input.extend_from_slice(&buffer[..count]);
+                    return Ok(count);
+                }
+                Err(error) if error.kind() == ErrorKind::Interrupted => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    pub(crate) fn shut_down(&self) {
+        let _ = either!(self, inner => inner.shutdown(Shutdown::Both));
+    }
+}
+
+/// Tries each of the host's addresses in turn.
+fn reach(address: &str, timeout: Option<Duration>) -> Result<TcpStream> {
+    let timeout = match timeout {
+        Some(timeout) => timeout,
+        None => return Ok(TcpStream::connect(address)?),
+    };
+    let mut last = Error::Address("the host has no address");
+    for address in address.to_socket_addrs()? {
+        match TcpStream::connect_timeout(&address, timeout) {
+            Ok(stream) => return Ok(stream),
+            Err(error) => last = Error::Io(error),
+        }
+    }
+    Err(last)
+}
+
+/// None if there is nothing yet.
+pub(crate) fn if_ready(outcome: io::Result<usize>) -> io::Result<Option<usize>> {
+    match outcome {
+        Ok(count) => Ok(Some(count)),
+        Err(error) if error.kind() == ErrorKind::WouldBlock => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// A socket whose caller waits for it.
+pub(crate) struct Socket {
+    plain: Plain,
+}
+
+impl Socket {
+    pub(crate) fn connect(options: &Options) -> Result<Socket> {
+        let plain = Plain::connect(&options.address, options.timeout)?;
+        either!(&plain, inner => inner.set_write_timeout(options.timeout)?);
+        let mut socket = Socket { plain };
+        socket.set_read_timeout(options.timeout)?;
+        Ok(socket)
+    }
+
+    pub(crate) fn set_read_timeout(&mut self, timeout: Option<Duration>) -> io::Result<()> {
+        either!(&self.plain, inner => inner.set_read_timeout(timeout))
+    }
+
+    pub(crate) fn receive(&mut self, input: &mut Vec<u8>) -> io::Result<usize> {
+        self.plain.receive(input)
+    }
+
+    /// Reads what is there already, or gives None if there is nothing yet.
+    pub(crate) fn receive_now(&mut self, input: &mut Vec<u8>) -> io::Result<Option<usize>> {
+        self.plain.set_nonblocking(true)?;
+        let outcome = self.plain.receive(input);
+        self.plain.set_nonblocking(false)?;
+        if_ready(outcome)
+    }
+
+    pub(crate) fn send(&mut self, bytes: &[u8]) -> io::Result<()> {
+        either!(&mut self.plain, inner => inner.write_all(bytes))
+    }
+
+    /// Sends a last thing if that is possible at once, and hangs up.
+    pub(crate) fn hang_up(&mut self, last: &[u8]) {
+        if !last.is_empty() && self.plain.set_nonblocking(true).is_ok() {
+            let _ = self.plain.write(last);
+        }
+        self.plain.shut_down();
+    }
+}

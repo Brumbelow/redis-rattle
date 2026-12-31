@@ -2,8 +2,7 @@
 
 #![dialect(Rust)]
 
-use crate::command::{Command, cmd};
-use crate::connection::Connection;
+use crate::command::Command;
 use crate::error::{Error, Result};
 use crate::from_value::FromValue;
 use crate::value::Value;
@@ -39,9 +38,10 @@ enum Start {
 }
 
 impl Table {
-    pub(crate) fn read<C: Connection>(connection: &mut C) -> Result<Table> {
+    /// Reads the answer to COMMAND.
+    pub(crate) fn new(entries: Vec<Value>) -> Result<Table> {
         let mut table = Table { commands: HashMap::new() };
-        for entry in connection.query::<Vec<Value>>(&cmd("COMMAND"))? {
+        for entry in entries {
             table.add(entry)?;
         }
         Ok(table)

@@ -1,0 +1,74 @@
+//! A socket that the reactor waits for.
+
+#![dialect(Rust)]
+
+use crate::asynchronous::epoll::{READABLE, WRITABLE};
+use crate::asynchronous::reactor::Source;
+use crate::asynchronous::run::elsewhere;
+use crate::error::Result;
+use crate::options::Options;
+use crate::socket::{Plain, if_ready};
+use std::io::{self, ErrorKind};
+use std::time::Duration;
+
+pub(crate) struct Socket {
+    plain: Plain,
+    source: Source,
+    read_timeout: Option<Duration>,
+    write_timeout: Option<Duration>,
+}
+
+impl Socket {
+    pub(crate) async fn connect(options: &Options) -> Result<Socket> {
+        let address = options.address.clone();
+        let timeout = options.timeout;
+        // To look up a host's name can take a while too.
+        let plain = elsewhere(move || Plain::connect(&address, timeout)).await??;
+        plain.set_nonblocking(true)?;
+        let source = Source::new(plain.descriptor())?;
+        Ok(Socket { plain, source, read_timeout: timeout, write_timeout: timeout })
+    }
+
+    pub(crate) fn set_read_timeout(&mut self, timeout: Option<Duration>) -> io::Result<()> {
+        self.read_timeout = timeout;
+        Ok(())
+    }
+
+    pub(crate) async fn receive(&mut self, input: &mut Vec<u8>) -> io::Result<usize> {
+        loop {
+            if let Some(count) = self.receive_now(input)? {
+                return Ok(count);
+            }
+            self.source.ready(READABLE, self.read_timeout).await?;
+        }
+    }
+
+    /// Reads what is there already, or gives None if there is nothing yet.
+    pub(crate) fn receive_now(&mut self, input: &mut Vec<u8>) -> io::Result<Option<usize>> {
+        if_ready(self.plain.receive(input))
+    }
+
+    pub(crate) async fn send(&mut self, bytes: &[u8]) -> io::Result<()> {
+        let mut sent = 0;
+        while sent < bytes.len() {
+            match self.plain.write(&bytes[sent..]) {
+                Ok(0) => return Err(ErrorKind::WriteZero.into()),
+                Ok(count) => sent += count,
+                Err(error) if error.kind() == ErrorKind::Interrupted => {}
+                Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                    self.source.ready(WRITABLE, self.write_timeout).await?;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+
+    /// Sends a last thing if that is possible at once, and hangs up.
+    pub(crate) fn hang_up(&mut self, last: &[u8]) {
+        if !last.is_empty() {
+            let _ = self.plain.write(last);
+        }
+        self.plain.shut_down();
+    }
+}

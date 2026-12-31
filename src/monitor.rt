@@ -7,12 +7,8 @@ use crate::command::cmd;
 use crate::error::{Error, Result};
 use crate::options::Options;
 use crate::value::Value;
+use crate::wait::now;
 use std::time::Duration;
-
-/// A connection that is told of each command. It slows the server down.
-pub struct Monitor {
-    client: Client,
-}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Monitored {
@@ -24,31 +20,44 @@ pub struct Monitored {
     pub words: Vec<Vec<u8>>,
 }
 
-impl Monitor {
-    pub fn connect(options: &Options) -> Result<Monitor> {
-        let mut client = Client::connect(options)?;
-        client.announce(&cmd("MONITOR"))?;
-        match client.next_value(options.timeout)? {
-            Some(Value::Status(text)) if text == "OK" => Ok(Monitor { client }),
-            _ => Err(Error::Protocol("no answer to MONITOR")),
+macro_rules! monitor {
+    ($wait:ident $($async:ident)?) => {
+        /// A connection that is told of each command. It slows the server down.
+        pub struct Monitor {
+            client: Client,
         }
-    }
 
-    /// The next command, or None if the time runs out first. Without a time it waits for ever.
-    pub fn next(&mut self, time: Option<Duration>) -> Result<Option<Monitored>> {
-        match self.client.next_value(time)? {
-            Some(Value::Status(line)) => match read(&line) {
-                Some(monitored) => Ok(Some(monitored)),
-                None => Err(Error::Protocol("a bad MONITOR line")),
-            },
-            Some(_) => Err(Error::Protocol("a bad MONITOR line")),
-            None => Ok(None),
+        impl Monitor {
+            pub $($async)? fn connect(options: &Options) -> Result<Monitor> {
+                let mut client = $wait!(Client::connect(options))?;
+                $wait!(client.announce(&cmd("MONITOR")))?;
+                match $wait!(client.next_value(options.timeout))? {
+                    Some(Value::Status(text)) if text == "OK" => Ok(Monitor { client }),
+                    _ => Err(Error::Protocol("no answer to MONITOR")),
+                }
+            }
+
+            /// The next command, or None if the time runs out first. Without a time it waits for ever.
+            pub $($async)? fn next(&mut self, time: Option<Duration>) -> Result<Option<Monitored>> {
+                match $wait!(self.client.next_value(time))? {
+                    Some(Value::Status(line)) => match crate::monitor::read(&line) {
+                        Some(monitored) => Ok(Some(monitored)),
+                        None => Err(Error::Protocol("a bad MONITOR line")),
+                    },
+                    Some(_) => Err(Error::Protocol("a bad MONITOR line")),
+                    None => Ok(None),
+                }
+            }
         }
-    }
+    };
 }
 
+pub(crate) use monitor;
+
+monitor!(now);
+
 /// Reads a line such as `1700000000.123456 [0 127.0.0.1:50000] "get" "a"`.
-fn read(line: &str) -> Option<Monitored> {
+pub(crate) fn read(line: &str) -> Option<Monitored> {
     let (time, rest) = line.split_once(" [")?;
     let (place, words) = rest.split_once("] ")?;
     let (database, source) = place.split_once(' ')?;

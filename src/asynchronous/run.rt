@@ -1,0 +1,225 @@
+//! Running futures.
+
+#![dialect(Rust)]
+
+use crate::asynchronous::reactor::Limit;
+use crate::pool::locked;
+use std::future::Future;
+use std::io;
+use std::pin::{Pin, pin};
+use std::sync::{Arc, Condvar, Mutex};
+use std::task::{Context, Poll, Wake, Waker};
+use std::thread;
+use std::time::Duration;
+
+/// Wakes a thread that sleeps.
+struct Alarm {
+    is_rung: Mutex<bool>,
+    rung: Condvar,
+}
+
+impl Wake for Alarm {
+    fn wake(self: Arc<Self>) {
+        *locked(&self.is_rung) = true;
+        self.rung.notify_one();
+    }
+}
+
+impl Alarm {
+    fn wait(&self) {
+        let mut is_rung = locked(&self.is_rung);
+        while !*is_rung {
+            is_rung = match self.rung.wait(is_rung) {
+                Ok(is_rung) => is_rung,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+        }
+        *is_rung = false;
+    }
+}
+
+/// Runs a future on this thread until it is done. Inside another future it would hold that one up.
+pub fn block_on<F: Future>(future: F) -> F::Output {
+    let alarm = Arc::new(Alarm { is_rung: Mutex::new(false), rung: Condvar::new() });
+    let waker = Waker::from(Arc::clone(&alarm));
+    let mut context = Context::from_waker(&waker);
+    let mut future = pin!(future);
+    loop {
+        if let Poll::Ready(output) = future.as_mut().poll(&mut context) {
+            return output;
+        }
+        alarm.wait();
+    }
+}
+
+struct Sleep {
+    limit: Limit,
+}
+
+impl Future for Sleep {
+    type Output = ();
+
+    fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<()> {
+        match self.limit.is_over(context) {
+            Ok(true) => Poll::Ready(()),
+            Ok(false) => Poll::Pending,
+            Err(error) => panic!("no reactor: {error}"),
+        }
+    }
+}
+
+/// Waits without holding up the thread.
+pub async fn sleep(time: Duration) {
+    Sleep { limit: Limit::new(Some(time)) }.await
+}
+
+struct Timeout<F: Future> {
+    future: Pin<Box<F>>,
+    sleep: Sleep,
+}
+
+impl<F: Future> Unpin for Timeout<F> {}
+
+impl<F: Future> Future for Timeout<F> {
+    type Output = Option<F::Output>;
+
+    fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Option<F::Output>> {
+        if let Poll::Ready(output) = self.future.as_mut().poll(context) {
+            return Poll::Ready(Some(output));
+        }
+        Pin::new(&mut self.sleep).poll(context).map(|_| None)
+    }
+}
+
+/// Runs a future for that long at most, and then drops it and gives None.
+pub async fn timeout<F: Future>(time: Duration, future: F) -> Option<F::Output> {
+    Timeout { future: Box::pin(future), sleep: Sleep { limit: Limit::new(Some(time)) } }.await
+}
+
+/// Tells which of several futures was woken.
+struct Child {
+    state: Mutex<ChildState>,
+}
+
+struct ChildState {
+    is_woken: bool,
+    parent: Option<Waker>,
+}
+
+impl Wake for Child {
+    fn wake(self: Arc<Self>) {
+        let parent = {
+            let mut state = locked(&self.state);
+            state.is_woken = true;
+            state.parent.take()
+        };
+        if let Some(parent) = parent {
+            parent.wake();
+        }
+    }
+}
+
+struct Part<F: Future> {
+    /// None once it is done.
+    future: Option<Pin<Box<F>>>,
+    child: Arc<Child>,
+    output: Option<F::Output>,
+}
+
+struct JoinAll<F: Future> {
+    parts: Vec<Part<F>>,
+}
+
+impl<F: Future> Unpin for JoinAll<F> {}
+
+impl<F: Future> Future for JoinAll<F> {
+    type Output = Vec<F::Output>;
+
+    fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Vec<F::Output>> {
+        let mut is_done = true;
+        for part in self.parts.iter_mut() {
+            is_done &= part.step(context);
+        }
+        if !is_done {
+            return Poll::Pending;
+        }
+        Poll::Ready(self.parts.iter_mut().filter_map(|part| part.output.take()).collect())
+    }
+}
+
+impl<F: Future> Part<F> {
+    /// Goes on with the future if it was woken, and says whether it is done.
+    fn step(&mut self, context: &mut Context<'_>) -> bool {
+        let future = match &mut self.future {
+            Some(future) => future,
+            None => return true,
+        };
+        let is_woken = {
+            let mut state = locked(&self.child.state);
+            state.parent = Some(context.waker().clone());
+            std::mem::take(&mut state.is_woken)
+        };
+        if is_woken {
+            let waker = Waker::from(Arc::clone(&self.child));
+            if let Poll::Ready(output) = future.as_mut().poll(&mut Context::from_waker(&waker)) {
+                self.output = Some(output);
+                self.future = None;
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// Runs the futures at the same time, and gives their outputs in the same order. Futures of different types can go
+/// together as `Pin<Box<dyn Future<Output = T>>>`.
+pub async fn join_all<F: Future>(futures: Vec<F>) -> Vec<F::Output> {
+    let mut parts = Vec::new();
+    for future in futures {
+        let state = Mutex::new(ChildState { is_woken: true, parent: None });
+        parts.push(Part { future: Some(Box::pin(future)), child: Arc::new(Child { state }), output: None });
+    }
+    JoinAll { parts }.await
+}
+
+struct Handoff<T> {
+    result: Option<T>,
+    waker: Option<Waker>,
+}
+
+struct Elsewhere<T> {
+    handoff: Arc<Mutex<Handoff<T>>>,
+}
+
+impl<T> Future for Elsewhere<T> {
+    type Output = T;
+
+    fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<T> {
+        let mut handoff = locked(&self.handoff);
+        match handoff.result.take() {
+            Some(result) => Poll::Ready(result),
+            None => {
+                handoff.waker = Some(context.waker().clone());
+                Poll::Pending
+            }
+        }
+    }
+}
+
+/// Does what would hold up this thread on a new one. If this is dropped, it still runs to its end.
+pub(crate) async fn elsewhere<T: Send + 'static, F: FnOnce() -> T + Send + 'static>(does: F) -> io::Result<T> {
+    let handoff = Arc::new(Mutex::new(Handoff { result: None, waker: None }));
+    let theirs = Arc::clone(&handoff);
+    thread::Builder::new().spawn(move || {
+        let result = does();
+        let waker = {
+            let mut handoff = locked(&theirs);
+            handoff.result = Some(result);
+            handoff.waker.take()
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    })?;
+    Ok(Elsewhere { handoff }.await)
+}

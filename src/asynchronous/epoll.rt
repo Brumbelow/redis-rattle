@@ -1,0 +1,89 @@
+//! Linux's way to wait for many sockets at once.
+
+#![dialect(Rust)]
+
+use std::io;
+use std::os::linux;
+use std::time::Duration;
+
+const EVENT_SIZE: usize = 12;
+const MOST_EVENTS: usize = 64;
+
+const CLOSE_ON_EXEC: u32 = 0o2000000;
+const NONBLOCKING: u32 = 0o4000;
+const ADD: u32 = 1;
+const CHANGE: u32 = 3;
+
+pub(crate) const READABLE: u32 = 1;
+pub(crate) const WRITABLE: u32 = 4;
+const ONCE: u32 = 1 << 30;
+
+/// The bell's own number.
+const BELL: u64 = 0;
+
+/// It is never closed, so the numbers of its descriptors stay its own.
+pub(crate) struct Epoll {
+    descriptor: u32,
+    /// An eventfd, which ends the wait when it is rung.
+    bell: u32,
+}
+
+impl Epoll {
+    pub(crate) fn new() -> io::Result<Epoll> {
+        let descriptor = checked(linux::epoll_create1(CLOSE_ON_EXEC))? as u32;
+        let bell = checked(linux::eventfd2(0, CLOSE_ON_EXEC | NONBLOCKING))? as u32;
+        checked(linux::epoll_ctl_add(descriptor, ADD, bell, Some(&event(READABLE, BELL))))?;
+        Ok(Epoll { descriptor, bell })
+    }
+
+    /// Reports once when the socket is ready for `what`, or has failed. `number` is what `wait` calls it.
+    pub(crate) fn watch(&self, socket: u32, what: u32, number: u64, is_known: bool) -> io::Result<()> {
+        let event = event(what | ONCE, number);
+        checked(if is_known {
+            linux::epoll_ctl_mod(self.descriptor, CHANGE, socket, Some(&event))
+        } else {
+            linux::epoll_ctl_add(self.descriptor, ADD, socket, Some(&event))
+        })?;
+        Ok(())
+    }
+
+    pub(crate) fn ring(&self) {
+        // It can only fail if the bell has been rung 2^64 times already.
+        linux::write(self.bell, &1u64.to_ne_bytes());
+    }
+
+    /// Waits until a socket is ready, the bell rings or the time is over, and gives the numbers of the ready ones.
+    pub(crate) fn wait(&self, time: Option<Duration>) -> Vec<u64> {
+        // Rounded up, so that it isn't over too early.
+        let time = match time {
+            Some(time) => time.as_nanos().div_ceil(1_000_000).min(i32::MAX as u128) as u32,
+            None => u32::MAX,
+        };
+        let mut events = [0; EVENT_SIZE * MOST_EVENTS];
+        let count = linux::epoll_wait(self.descriptor, &mut events, MOST_EVENTS as u32, time).max(0) as usize;
+        let mut numbers = Vec::new();
+        for event in events.chunks_exact(EVENT_SIZE).take(count) {
+            let mut number = [0; 8];
+            number.copy_from_slice(&event[4..]);
+            match u64::from_ne_bytes(number) {
+                BELL => {
+                    linux::read(self.bell, &mut [0; 8]);
+                }
+                number => numbers.push(number),
+            }
+        }
+        numbers
+    }
+}
+
+/// Linux's `epoll_event`.
+fn event(what: u32, number: u64) -> [u8; EVENT_SIZE] {
+    let mut event = [0; EVENT_SIZE];
+    event[..4].copy_from_slice(&what.to_ne_bytes());
+    event[4..].copy_from_slice(&number.to_ne_bytes());
+    event
+}
+
+fn checked(answer: isize) -> io::Result<isize> {
+    if answer < 0 { Err(io::Error::from_raw_os_error(-answer as i32)) } else { Ok(answer) }
+}

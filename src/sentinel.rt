@@ -3,89 +3,110 @@
 #![dialect(Rust)]
 
 use crate::client::Client;
-use crate::command::cmd;
+use crate::command::{Command, cmd};
 use crate::commands::Commands;
 use crate::connection::Connection;
 use crate::error::{Error, Result};
 use crate::from_value::FromValue;
 use crate::options::{Address, Options};
 use crate::value::Value;
+use crate::wait::now;
 use std::collections::BTreeMap;
 
-/// Sentinels that watch the same masters.
-#[derive(Clone, Debug)]
-pub struct Sentinel {
-    sentinels: Vec<Options>,
-}
+macro_rules! sentinel {
+    ($wait:ident $($async:ident)?) => {
+        /// Sentinels that watch the same masters.
+        #[derive(Clone, Debug)]
+        pub struct Sentinel {
+            sentinels: Vec<Options>,
+        }
 
-impl Sentinel {
-    /// Each sentinel has its own options, since its password may be another than the masters'.
-    pub fn new(sentinels: Vec<Options>) -> Sentinel {
-        Sentinel { sentinels }
-    }
+        impl Sentinel {
+            /// Each sentinel has its own options, since its password may be another than the masters'.
+            pub fn new(sentinels: Vec<Options>) -> Sentinel {
+                Sentinel { sentinels }
+            }
 
-    /// Asks each sentinel in turn until one answers.
-    fn ask<T>(&self, question: impl Fn(&mut Client) -> Result<Option<T>>) -> Result<T> {
-        let mut last = Error::Sentinel("there is no sentinel to ask");
-        for sentinel in &self.sentinels {
-            match Client::connect(sentinel).and_then(|mut client| question(&mut client)) {
-                Ok(Some(answer)) => return Ok(answer),
-                Ok(None) => last = Error::Sentinel("no sentinel knows such a master"),
-                Err(error) => last = error,
+            /// Asks each sentinel in turn until one answers.
+            $($async)? fn ask<T: FromValue>(&self, question: &Command) -> Result<T> {
+                let mut last = Error::Sentinel("there is no sentinel to ask");
+                for sentinel in &self.sentinels {
+                    match $wait!(Sentinel::ask_one(sentinel, question)) {
+                        Ok(Value::Null) => last = Error::Sentinel("no sentinel knows such a master"),
+                        Ok(answer) => return T::from_value(answer),
+                        Err(error) => last = error,
+                    }
+                }
+                Err(last)
+            }
+
+            $($async)? fn ask_one(sentinel: &Options, question: &Command) -> Result<Value> {
+                let mut client = $wait!(Client::connect(sentinel))?;
+                $wait!(client.command(question))
+            }
+
+            /// The host and port of the master that goes by `name`.
+            pub $($async)? fn master_address(&self, name: &str) -> Result<(String, u16)> {
+                $wait!(self.ask(&cmd("SENTINEL").arg("GET-MASTER-ADDR-BY-NAME").arg(name)))
+            }
+
+            /// The hosts and ports of the replicas that are up.
+            pub $($async)? fn replica_addresses(&self, name: &str) -> Result<Vec<(String, u16)>> {
+                let replicas: Vec<BTreeMap<String, String>> =
+                    $wait!(self.ask(&cmd("SENTINEL").arg("REPLICAS").arg(name)))?;
+                let mut addresses = Vec::new();
+                for replica in replicas {
+                    let is_down = match replica.get("flags") {
+                        Some(flags) => {
+                            flags.split(',').any(|flag| matches!(flag, "s_down" | "o_down" | "disconnected"))
+                        }
+                        None => true,
+                    };
+                    if let (false, Some(host), Some(port)) = (is_down, replica.get("ip"), replica.get("port")) {
+                        addresses.push((host.clone(), port.parse::<u16>().map_err(|_| Error::Type("a port"))?));
+                    }
+                }
+                Ok(addresses)
+            }
+
+            /// Connects to the master. The options' own address isn't used.
+            pub $($async)? fn master(&self, name: &str, options: &Options) -> Result<Client> {
+                let address = $wait!(self.master_address(name))?;
+                $wait!(Sentinel::connect(options, address, "master", "the server is no longer the master"))
+            }
+
+            /// Connects to the first replica that answers. The options' own address isn't used.
+            pub $($async)? fn replica(&self, name: &str, options: &Options) -> Result<Client> {
+                let mut last = Error::Sentinel("the master has no replica that is up");
+                for address in $wait!(self.replica_addresses(name))? {
+                    match $wait!(Sentinel::connect(options, address, "slave", "the server is no longer a replica")) {
+                        Ok(client) => return Ok(client),
+                        Err(error) => last = error,
+                    }
+                }
+                Err(last)
+            }
+
+            /// Connects, and asks the server itself for its role, since a sentinel can be behind.
+            $($async)? fn connect(
+                options: &Options,
+                address: (String, u16),
+                role: &str,
+                otherwise: &'static str,
+            ) -> Result<Client> {
+                let (host, port) = address;
+                let host = if host.contains(':') { format!("[{host}]") } else { host };
+                let options = Options { address: Address::Tcp(format!("{host}:{port}")), ..options.clone() };
+                let mut client = $wait!(Client::connect(&options))?;
+                match $wait!(client.role())?.into_iter().next() {
+                    Some(Value::Bytes(found)) if found == role.as_bytes() => Ok(client),
+                    _ => Err(Error::Sentinel(otherwise)),
+                }
             }
         }
-        Err(last)
-    }
-
-    /// The host and port of the master that goes by `name`.
-    pub fn master_address(&self, name: &str) -> Result<(String, u16)> {
-        self.ask(|client| client.query(&cmd("SENTINEL").arg("GET-MASTER-ADDR-BY-NAME").arg(name)))
-    }
-
-    /// The hosts and ports of the replicas that are up.
-    pub fn replica_addresses(&self, name: &str) -> Result<Vec<(String, u16)>> {
-        let replicas: Vec<BTreeMap<String, String>> =
-            self.ask(|client| client.query(&cmd("SENTINEL").arg("REPLICAS").arg(name)))?;
-        let mut addresses = Vec::new();
-        for replica in replicas {
-            let is_down = match replica.get("flags") {
-                Some(flags) => flags.split(',').any(|flag| matches!(flag, "s_down" | "o_down" | "disconnected")),
-                None => true,
-            };
-            if let (false, Some(host), Some(port)) = (is_down, replica.get("ip"), replica.get("port")) {
-                addresses.push((host.clone(), port.parse::<u16>().map_err(|_| Error::Type("a port"))?));
-            }
-        }
-        Ok(addresses)
-    }
-
-    /// Connects to the master. The options' own address isn't used.
-    pub fn master(&self, name: &str, options: &Options) -> Result<Client> {
-        let address = self.master_address(name)?;
-        connect(options, address, "master", "the server is no longer the master")
-    }
-
-    /// Connects to the first replica that answers. The options' own address isn't used.
-    pub fn replica(&self, name: &str, options: &Options) -> Result<Client> {
-        let mut last = Error::Sentinel("the master has no replica that is up");
-        for address in self.replica_addresses(name)? {
-            match connect(options, address, "slave", "the server is no longer a replica") {
-                Ok(client) => return Ok(client),
-                Err(error) => last = error,
-            }
-        }
-        Err(last)
-    }
+    };
 }
 
-/// Connects, and asks the server itself for its role, since a sentinel can be behind.
-fn connect(options: &Options, address: (String, u16), role: &str, otherwise: &'static str) -> Result<Client> {
-    let (host, port) = address;
-    let host = if host.contains(':') { format!("[{host}]") } else { host };
-    let options = Options { address: Address::Tcp(format!("{host}:{port}")), ..options.clone() };
-    let mut client = Client::connect(&options)?;
-    match client.role()?.into_iter().next() {
-        Some(Value::Bytes(found)) if found == role.as_bytes() => Ok(client),
-        _ => Err(Error::Sentinel(otherwise)),
-    }
-}
+pub(crate) use sentinel;
+
+sentinel!(now);

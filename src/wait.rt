@@ -1,0 +1,26 @@
+//! One text for both kinds of client. A macro such as `client` holds it, and takes one of these for where it waits: the
+//! blocking client waits there by itself, and the async one gives way to other work.
+
+#![dialect(Rust)]
+
+use std::thread;
+use std::time::Duration;
+
+macro_rules! now {
+    ($what:expr) => {
+        $what
+    };
+}
+
+macro_rules! later {
+    ($what:expr) => {
+        $what.await
+    };
+}
+
+pub(crate) use later;
+pub(crate) use now;
+
+pub(crate) fn pause(time: Duration) {
+    thread::sleep(time);
+}

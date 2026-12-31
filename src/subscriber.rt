@@ -8,6 +8,7 @@ use crate::error::{Error, Result};
 use crate::from_value::FromValue;
 use crate::options::Options;
 use crate::value::Value;
+use crate::wait::now;
 use std::collections::{BTreeSet, VecDeque};
 use std::io::ErrorKind;
 use std::time::Duration;
@@ -20,18 +21,7 @@ pub struct Message {
     pub payload: Vec<u8>,
 }
 
-/// A connection that only receives messages.
-pub struct Subscriber {
-    client: Client,
-    options: Options,
-    channels: BTreeSet<Vec<u8>>,
-    patterns: BTreeSet<Vec<u8>>,
-    shard_channels: BTreeSet<Vec<u8>>,
-    /// Messages that came while something else was awaited.
-    early: VecDeque<Message>,
-}
-
-enum News {
+pub(crate) enum News {
     Message(Message),
     /// The kind of change, and its channel or pattern.
     Changed(String, Vec<u8>),
@@ -39,157 +29,176 @@ enum News {
     Other,
 }
 
-impl Subscriber {
-    pub fn open(url: &str) -> Result<Subscriber> {
-        Subscriber::connect(&Options::parse(url)?)
-    }
+macro_rules! subscriber {
+    ($wait:ident $($async:ident)?) => {
+        /// A connection that only receives messages.
+        pub struct Subscriber {
+            client: Client,
+            options: Options,
+            channels: BTreeSet<Vec<u8>>,
+            patterns: BTreeSet<Vec<u8>>,
+            shard_channels: BTreeSet<Vec<u8>>,
+            /// Messages that came while something else was awaited.
+            early: VecDeque<Message>,
+        }
 
-    pub fn connect(options: &Options) -> Result<Subscriber> {
-        Ok(Subscriber {
-            client: Client::connect(options)?,
-            options: options.clone(),
-            channels: BTreeSet::new(),
-            patterns: BTreeSet::new(),
-            shard_channels: BTreeSet::new(),
-            early: VecDeque::new(),
-        })
-    }
-
-    pub fn subscribe<K: Argument>(&mut self, channels: &[K]) -> Result<()> {
-        self.change("SUBSCRIBE", &words(channels))
-    }
-
-    /// Subscribes to every channel that matches a pattern such as `news.*`.
-    pub fn psubscribe<K: Argument>(&mut self, patterns: &[K]) -> Result<()> {
-        self.change("PSUBSCRIBE", &words(patterns))
-    }
-
-    /// Subscribes to channels that `spublish` publishes to. In a cluster they have to be in this node's slots.
-    pub fn ssubscribe<K: Argument>(&mut self, channels: &[K]) -> Result<()> {
-        self.change("SSUBSCRIBE", &words(channels))
-    }
-
-    /// Given no channels, it unsubscribes from all. The other two are the same.
-    pub fn unsubscribe<K: Argument>(&mut self, channels: &[K]) -> Result<()> {
-        let all = self.channels.iter().cloned().collect();
-        self.change("UNSUBSCRIBE", &if channels.is_empty() { all } else { words(channels) })
-    }
-
-    pub fn punsubscribe<K: Argument>(&mut self, patterns: &[K]) -> Result<()> {
-        let all = self.patterns.iter().cloned().collect();
-        self.change("PUNSUBSCRIBE", &if patterns.is_empty() { all } else { words(patterns) })
-    }
-
-    pub fn sunsubscribe<K: Argument>(&mut self, channels: &[K]) -> Result<()> {
-        let all = self.shard_channels.iter().cloned().collect();
-        self.change("SUNSUBSCRIBE", &if channels.is_empty() { all } else { words(channels) })
-    }
-
-    /// The next message. It waits for ever.
-    pub fn next(&mut self) -> Result<Message> {
-        loop {
-            if let Some(message) = self.receive(None)? {
-                return Ok(message);
+        impl Subscriber {
+            pub $($async)? fn open(url: &str) -> Result<Subscriber> {
+                $wait!(Subscriber::connect(&Options::parse(url)?))
             }
-        }
-    }
 
-    /// The next message, or None if the server is silent for that long.
-    pub fn next_within(&mut self, time: Duration) -> Result<Option<Message>> {
-        self.receive(Some(time))
-    }
-
-    /// Finds out whether the server is still there.
-    pub fn ping(&mut self) -> Result<()> {
-        self.client.announce(&cmd("PING"))?;
-        loop {
-            match self.awaited()? {
-                News::Pong => return Ok(()),
-                News::Message(message) => self.early.push_back(message),
-                News::Changed(kind, name) => self.note(&kind, name),
-                News::Other => {}
+            pub $($async)? fn connect(options: &Options) -> Result<Subscriber> {
+                Ok(Subscriber {
+                    client: $wait!(Client::connect(options))?,
+                    options: options.clone(),
+                    channels: BTreeSet::new(),
+                    patterns: BTreeSet::new(),
+                    shard_channels: BTreeSet::new(),
+                    early: VecDeque::new(),
+                })
             }
-        }
-    }
 
-    /// Connects again after a failure, with the same subscriptions. Messages from in between are lost.
-    pub fn reconnect(&mut self) -> Result<()> {
-        self.client = Client::connect(&self.options)?;
-        let kinds = [
-            ("SUBSCRIBE", std::mem::take(&mut self.channels)),
-            ("PSUBSCRIBE", std::mem::take(&mut self.patterns)),
-            ("SSUBSCRIBE", std::mem::take(&mut self.shard_channels)),
-        ];
-        for (name, channels) in kinds {
-            self.change(name, &channels.into_iter().collect())?;
-        }
-        Ok(())
-    }
-
-    fn receive(&mut self, timeout: Option<Duration>) -> Result<Option<Message>> {
-        if let Some(message) = self.early.pop_front() {
-            return Ok(Some(message));
-        }
-        while let Some(value) = self.client.next_value(timeout)? {
-            match read(value)? {
-                News::Message(message) => return Ok(Some(message)),
-                // A cluster ends a subscription by itself when the channel's slot moves.
-                News::Changed(kind, name) => self.note(&kind, name),
-                News::Pong | News::Other => {}
+            pub $($async)? fn subscribe<K: Argument>(&mut self, channels: &[K]) -> Result<()> {
+                $wait!(self.change("SUBSCRIBE", &words(channels)))
             }
-        }
-        Ok(None)
-    }
 
-    // Redis confirms each channel by itself.
-    fn change(&mut self, name: &str, channels: &Vec<Vec<u8>>) -> Result<()> {
-        if channels.is_empty() {
-            return Ok(());
-        }
-        self.client.announce(&cmd(name).args(channels))?;
-        let mut confirmed = 0;
-        while confirmed < channels.len() {
-            match self.awaited()? {
-                News::Message(message) => self.early.push_back(message),
-                News::Changed(kind, channel) => {
-                    if kind.eq_ignore_ascii_case(name) {
-                        confirmed += 1;
+            /// Subscribes to every channel that matches a pattern such as `news.*`.
+            pub $($async)? fn psubscribe<K: Argument>(&mut self, patterns: &[K]) -> Result<()> {
+                $wait!(self.change("PSUBSCRIBE", &words(patterns)))
+            }
+
+            /// Subscribes to channels that `spublish` publishes to. In a cluster they have to be in this node's slots.
+            pub $($async)? fn ssubscribe<K: Argument>(&mut self, channels: &[K]) -> Result<()> {
+                $wait!(self.change("SSUBSCRIBE", &words(channels)))
+            }
+
+            /// Given no channels, it unsubscribes from all. The other two are the same.
+            pub $($async)? fn unsubscribe<K: Argument>(&mut self, channels: &[K]) -> Result<()> {
+                let all = self.channels.iter().cloned().collect();
+                $wait!(self.change("UNSUBSCRIBE", &if channels.is_empty() { all } else { words(channels) }))
+            }
+
+            pub $($async)? fn punsubscribe<K: Argument>(&mut self, patterns: &[K]) -> Result<()> {
+                let all = self.patterns.iter().cloned().collect();
+                $wait!(self.change("PUNSUBSCRIBE", &if patterns.is_empty() { all } else { words(patterns) }))
+            }
+
+            pub $($async)? fn sunsubscribe<K: Argument>(&mut self, channels: &[K]) -> Result<()> {
+                let all = self.shard_channels.iter().cloned().collect();
+                $wait!(self.change("SUNSUBSCRIBE", &if channels.is_empty() { all } else { words(channels) }))
+            }
+
+            /// The next message. It waits for ever.
+            pub $($async)? fn next(&mut self) -> Result<Message> {
+                loop {
+                    if let Some(message) = $wait!(self.receive(None))? {
+                        return Ok(message);
                     }
-                    self.note(&kind, channel);
                 }
-                News::Pong | News::Other => {}
+            }
+
+            /// The next message, or None if the server is silent for that long.
+            pub $($async)? fn next_within(&mut self, time: Duration) -> Result<Option<Message>> {
+                $wait!(self.receive(Some(time)))
+            }
+
+            /// Finds out whether the server is still there.
+            pub $($async)? fn ping(&mut self) -> Result<()> {
+                $wait!(self.client.announce(&cmd("PING")))?;
+                loop {
+                    match $wait!(self.awaited())? {
+                        News::Pong => return Ok(()),
+                        News::Message(message) => self.early.push_back(message),
+                        News::Changed(kind, name) => self.note(&kind, name),
+                        News::Other => {}
+                    }
+                }
+            }
+
+            /// Connects again after a failure, with the same subscriptions. Messages from in between are lost.
+            pub $($async)? fn reconnect(&mut self) -> Result<()> {
+                self.client = $wait!(Client::connect(&self.options))?;
+                let kinds = [
+                    ("SUBSCRIBE", std::mem::take(&mut self.channels)),
+                    ("PSUBSCRIBE", std::mem::take(&mut self.patterns)),
+                    ("SSUBSCRIBE", std::mem::take(&mut self.shard_channels)),
+                ];
+                for (name, channels) in kinds {
+                    $wait!(self.change(name, &channels.into_iter().collect()))?;
+                }
+                Ok(())
+            }
+
+            $($async)? fn receive(&mut self, timeout: Option<Duration>) -> Result<Option<Message>> {
+                if let Some(message) = self.early.pop_front() {
+                    return Ok(Some(message));
+                }
+                while let Some(value) = $wait!(self.client.next_value(timeout))? {
+                    match crate::subscriber::read(value)? {
+                        News::Message(message) => return Ok(Some(message)),
+                        // A cluster ends a subscription by itself when the channel's slot moves.
+                        News::Changed(kind, name) => self.note(&kind, name),
+                        News::Pong | News::Other => {}
+                    }
+                }
+                Ok(None)
+            }
+
+            // Redis confirms each channel by itself.
+            $($async)? fn change(&mut self, name: &str, channels: &Vec<Vec<u8>>) -> Result<()> {
+                if channels.is_empty() {
+                    return Ok(());
+                }
+                $wait!(self.client.announce(&cmd(name).args(channels)))?;
+                let mut confirmed = 0;
+                while confirmed < channels.len() {
+                    match $wait!(self.awaited())? {
+                        News::Message(message) => self.early.push_back(message),
+                        News::Changed(kind, channel) => {
+                            if kind.eq_ignore_ascii_case(name) {
+                                confirmed += 1;
+                            }
+                            self.note(&kind, channel);
+                        }
+                        News::Pong | News::Other => {}
+                    }
+                }
+                Ok(())
+            }
+
+            $($async)? fn awaited(&mut self) -> Result<News> {
+                match $wait!(self.client.next_value(self.options.timeout))? {
+                    Some(value) => crate::subscriber::read(value),
+                    None => {
+                        self.client.close();
+                        Err(Error::Io(ErrorKind::TimedOut.into()))
+                    }
+                }
+            }
+
+            fn note(&mut self, kind: &str, name: Vec<u8>) {
+                match kind {
+                    "subscribe" => self.channels.insert(name),
+                    "psubscribe" => self.patterns.insert(name),
+                    "ssubscribe" => self.shard_channels.insert(name),
+                    "unsubscribe" => self.channels.remove(&name),
+                    "punsubscribe" => self.patterns.remove(&name),
+                    _ => self.shard_channels.remove(&name),
+                };
             }
         }
-        Ok(())
-    }
-
-    fn awaited(&mut self) -> Result<News> {
-        match self.client.next_value(self.options.timeout)? {
-            Some(value) => read(value),
-            None => {
-                self.client.close();
-                Err(Error::Io(ErrorKind::TimedOut.into()))
-            }
-        }
-    }
-
-    fn note(&mut self, kind: &str, name: Vec<u8>) {
-        match kind {
-            "subscribe" => self.channels.insert(name),
-            "psubscribe" => self.patterns.insert(name),
-            "ssubscribe" => self.shard_channels.insert(name),
-            "unsubscribe" => self.channels.remove(&name),
-            "punsubscribe" => self.patterns.remove(&name),
-            _ => self.shard_channels.remove(&name),
-        };
-    }
+    };
 }
 
-fn words<K: Argument>(channels: &[K]) -> Vec<Vec<u8>> {
+pub(crate) use subscriber;
+
+subscriber!(now);
+
+pub(crate) fn words<K: Argument>(channels: &[K]) -> Vec<Vec<u8>> {
     channels.iter().map(|channel| channel.to_argument()).collect()
 }
 
-fn read(value: Value) -> Result<News> {
+pub(crate) fn read(value: Value) -> Result<News> {
     let items = match value {
         Value::Push(items) | Value::Array(items) => items,
         Value::Status(text) if text == "PONG" => return Ok(News::Pong),

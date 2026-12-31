@@ -2,6 +2,7 @@
 
 #![dialect(Rust)]
 
+use crate::asynchronous::Connection as AsyncConnection;
 use crate::command::Command;
 use crate::connection::{Connection, accept};
 use crate::error::Result;
@@ -42,6 +43,22 @@ impl Pipeline {
     /// Runs the commands as one transaction. None means that a key under `watch` has changed, so nothing ran.
     pub fn transaction<T: FromValue, C: Connection>(&self, connection: &mut C) -> Result<Option<T>> {
         match connection.transaction(&self.commands)? {
+            Some(replies) => Ok(Some(read(replies)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Like `execute`, for an async connection. The next two are the same.
+    pub async fn execute_async<C: AsyncConnection>(&self, connection: &mut C) -> Result<Vec<Value>> {
+        connection.pipeline(&self.commands).await
+    }
+
+    pub async fn query_async<T: FromValue, C: AsyncConnection>(&self, connection: &mut C) -> Result<T> {
+        read(self.execute_async(connection).await?)
+    }
+
+    pub async fn transaction_async<T: FromValue, C: AsyncConnection>(&self, connection: &mut C) -> Result<Option<T>> {
+        match connection.transaction(&self.commands).await? {
             Some(replies) => Ok(Some(read(replies)?)),
             None => Ok(None),
         }

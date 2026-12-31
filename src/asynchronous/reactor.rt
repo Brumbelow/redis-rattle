@@ -1,0 +1,199 @@
+//! Wakes futures when a socket is ready or a time is over.
+
+#![dialect(Rust)]
+
+use crate::asynchronous::epoll::Epoll;
+use crate::pool::locked;
+use std::collections::BTreeMap;
+use std::future::Future;
+use std::io::{self, ErrorKind};
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::task::{Context, Poll, Waker};
+use std::thread;
+use std::time::{Duration, Instant};
+
+pub(crate) struct Reactor {
+    epoll: Epoll,
+    waiting: Mutex<Waiting>,
+}
+
+/// A waker that is taken out or replaced is dropped after the lock, as that may drop a future, which locks it too.
+struct Waiting {
+    /// The last number that was given out. No number comes twice, so a late event can't reach another socket.
+    last: u64,
+    sockets: BTreeMap<u64, Waker>,
+    times: BTreeMap<(Instant, u64), Waker>,
+    /// When the thread will look again by itself, or None if it waits for ever.
+    next_look: Option<Instant>,
+}
+
+static REACTOR: OnceLock<std::result::Result<Arc<Reactor>, ErrorKind>> = OnceLock::new();
+
+/// Starts it if it doesn't run yet.
+pub(crate) fn reactor() -> io::Result<&'static Reactor> {
+    match REACTOR.get_or_init(|| Reactor::start().map_err(|error| error.kind())) {
+        Ok(reactor) => Ok(&**reactor),
+        Err(kind) => Err((*kind).into()),
+    }
+}
+
+impl Reactor {
+    fn start() -> io::Result<Arc<Reactor>> {
+        let waiting = Waiting { last: 0, sockets: BTreeMap::new(), times: BTreeMap::new(), next_look: None };
+        let reactor = Arc::new(Reactor { epoll: Epoll::new()?, waiting: Mutex::new(waiting) });
+        let its_own = Arc::clone(&reactor);
+        thread::Builder::new().name("redis".to_string()).spawn(move || {
+            loop {
+                its_own.turn();
+            }
+        })?;
+        Ok(reactor)
+    }
+
+    fn turn(&self) {
+        let time = {
+            let mut waiting = locked(&self.waiting);
+            waiting.next_look = waiting.times.keys().next().map(|(until, _)| *until);
+            waiting.next_look.map(|until| until.saturating_duration_since(Instant::now()))
+        };
+        let ready = self.epoll.wait(time);
+        for waker in self.take_ready(ready) {
+            waker.wake();
+        }
+    }
+
+    fn take_ready(&self, ready: Vec<u64>) -> Vec<Waker> {
+        let mut waiting = locked(&self.waiting);
+        let mut wakers: Vec<Waker> = ready.iter().filter_map(|number| waiting.sockets.remove(number)).collect();
+        let now = Instant::now();
+        while let Some(first) = waiting.times.first_entry() {
+            if first.key().0 > now {
+                break;
+            }
+            wakers.push(first.remove());
+        }
+        wakers
+    }
+
+    fn number(&self) -> u64 {
+        let mut waiting = locked(&self.waiting);
+        waiting.last += 1;
+        waiting.last
+    }
+
+    fn wake_at(&self, until: Instant, number: u64, waker: &Waker) {
+        let (_before, is_sooner) = {
+            let mut waiting = locked(&self.waiting);
+            let before = waiting.times.insert((until, number), waker.clone());
+            (before, waiting.next_look.is_none_or(|next| until < next))
+        };
+        if is_sooner {
+            self.epoll.ring();
+        }
+    }
+
+    fn forget_time(&self, until: Instant, number: u64) {
+        let _waker = locked(&self.waiting).times.remove(&(until, number));
+    }
+}
+
+/// A time that something may take.
+pub(crate) struct Limit {
+    /// The time, and its number if a waker is there for it. None is no limit.
+    until: Option<(Instant, Option<u64>)>,
+}
+
+impl Limit {
+    /// A time that is too far away to count to is no limit.
+    pub(crate) fn new(time: Option<Duration>) -> Limit {
+        Limit { until: time.and_then(|time| Instant::now().checked_add(time)).map(|until| (until, None)) }
+    }
+
+    /// Whether the time is over. If it isn't, the future is polled again when it is.
+    pub(crate) fn is_over(&mut self, context: &Context<'_>) -> io::Result<bool> {
+        if let Some((until, number)) = &mut self.until {
+            if Instant::now() >= *until {
+                return Ok(true);
+            }
+            let reactor = reactor()?;
+            let number = *number.get_or_insert_with(|| reactor.number());
+            reactor.wake_at(*until, number, context.waker());
+        }
+        Ok(false)
+    }
+}
+
+impl Drop for Limit {
+    fn drop(&mut self) {
+        if let (Some((until, Some(number))), Ok(reactor)) = (self.until, reactor()) {
+            reactor.forget_time(until, number);
+        }
+    }
+}
+
+/// A socket that the reactor can watch.
+pub(crate) struct Source {
+    descriptor: u32,
+    number: u64,
+    is_known: bool,
+}
+
+impl Source {
+    pub(crate) fn new(descriptor: i32) -> io::Result<Source> {
+        Ok(Source { descriptor: descriptor as u32, number: reactor()?.number(), is_known: false })
+    }
+
+    /// Waits until the socket may be ready, or fails with `TimedOut`.
+    pub(crate) fn ready(&mut self, what: u32, time: Option<Duration>) -> Ready<'_> {
+        Ready { source: self, what, limit: Limit::new(time), is_watched: false }
+    }
+}
+
+pub(crate) struct Ready<'a> {
+    source: &'a mut Source,
+    what: u32,
+    limit: Limit,
+    is_watched: bool,
+}
+
+impl Future for Ready<'_> {
+    type Output = io::Result<()>;
+
+    fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(match self.step(context) {
+            Ok(true) => Ok(()),
+            Ok(false) => return Poll::Pending,
+            Err(error) => Err(error),
+        })
+    }
+}
+
+impl Ready<'_> {
+    fn step(&mut self, context: &Context<'_>) -> io::Result<bool> {
+        let reactor = reactor()?;
+        let number = self.source.number;
+        let _before = {
+            let mut waiting = locked(&reactor.waiting);
+            // The reactor takes the waker out when the socket is ready.
+            if self.is_watched && !waiting.sockets.contains_key(&number) {
+                return Ok(true);
+            }
+            waiting.sockets.insert(number, context.waker().clone())
+        };
+        if !self.is_watched {
+            self.is_watched = true;
+            reactor.epoll.watch(self.source.descriptor, self.what, number, self.source.is_known)?;
+            self.source.is_known = true;
+        }
+        if self.limit.is_over(context)? { Err(ErrorKind::TimedOut.into()) } else { Ok(false) }
+    }
+}
+
+impl Drop for Ready<'_> {
+    fn drop(&mut self) {
+        if let (true, Ok(reactor)) = (self.is_watched, reactor()) {
+            let _waker = locked(&reactor.waiting).sockets.remove(&self.source.number);
+        }
+    }
+}

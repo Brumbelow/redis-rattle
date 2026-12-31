@@ -1,109 +1,148 @@
-//! The socket below a connection.
+//! What a connection's bytes go through: its socket, and TLS if it has that.
 
 #![dialect(Rust)]
 
 use crate::error::{Error, Result};
 use crate::options::{Address, Options};
-use crate::tls::Secret;
-use std::io::{self, ErrorKind, Read, Write};
-use std::net::{Shutdown, TcpStream, ToSocketAddrs};
-use std::os::unix::net::UnixStream;
+use crate::socket::Socket;
+use crate::tls::{RECORD_SIZE, Session, drained, host_of, opened};
+use crate::wait::now;
+use std::io::{self, ErrorKind};
 use std::time::Duration;
 
-pub(crate) enum Stream {
-    Tcp(TcpStream),
-    Unix(UnixStream),
-    Secret(Secret),
-}
-
-/// For what is the same for each kind of socket.
-macro_rules! either {
-    ($stream:expr, $inner:ident => $does:expr) => {
-        match $stream {
-            Stream::Tcp($inner) => $does,
-            Stream::Unix($inner) => $does,
-            Stream::Secret(Secret { socket: $inner, .. }) => $does,
+macro_rules! stream {
+    ($wait:ident $($async:ident)?) => {
+        pub(crate) struct Stream {
+            socket: Socket,
+            session: Option<Box<dyn Session>>,
         }
-    };
-}
 
-impl Stream {
-    pub(crate) fn connect(options: &Options) -> Result<Stream> {
-        let stream = match &options.address {
-            Address::Tcp(address) => {
-                let stream = reach(address, options.timeout)?;
-                stream.set_nodelay(true)?;
-                match &options.tls {
-                    Some(tls) => {
-                        stream.set_read_timeout(options.timeout)?;
-                        stream.set_write_timeout(options.timeout)?;
-                        Stream::Secret(Secret::connect(stream, &**tls, address)?)
+        impl Stream {
+            pub(crate) $($async)? fn connect(options: &Options) -> Result<Stream> {
+                let session = match (&options.tls, &options.address) {
+                    (Some(tls), Address::Tcp(address)) => Some(tls.start(host_of(address))?),
+                    (Some(_), Address::Unix(_)) => return Err(Error::Address("TLS needs a host and port")),
+                    (None, _) => None,
+                };
+                let mut stream = Stream { socket: $wait!(Socket::connect(options))?, session };
+                $wait!(stream.shake())?;
+                Ok(stream)
+            }
+
+            /// Shakes hands. Each wait for the server takes as long as the timeout at most.
+            $($async)? fn shake(&mut self) -> Result<()> {
+                loop {
+                    let outcome = match &mut self.session {
+                        Some(session) => session.shake(),
+                        None => return Ok(()),
+                    };
+                    // If it failed, this tells the server why.
+                    let sent = $wait!(self.flush());
+                    if outcome? {
+                        sent?;
+                        return Ok(());
                     }
-                    None => Stream::Tcp(stream),
+                    sent?;
+                    if !$wait!(self.feed())? {
+                        return Err(Error::Tls("the server closed the connection during the handshake".to_string()));
+                    }
                 }
             }
-            Address::Unix(_) if options.tls.is_some() => return Err(Error::Address("TLS needs a host and port")),
-            Address::Unix(path) => Stream::Unix(UnixStream::connect(path.as_str())?),
-        };
-        stream.set_read_timeout(options.timeout)?;
-        either!(&stream, inner => inner.set_write_timeout(options.timeout)?);
-        Ok(stream)
-    }
 
-    pub(crate) fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
-        either!(self, inner => inner.set_read_timeout(timeout))
-    }
+            /// Sends what the session has for the server.
+            $($async)? fn flush(&mut self) -> io::Result<()> {
+                let bytes = match &mut self.session {
+                    Some(session) => drained(session),
+                    None => return Ok(()),
+                };
+                $wait!(self.socket.send(&bytes))
+            }
 
-    pub(crate) fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        match self {
-            Stream::Tcp(inner) => inner.read(buffer),
-            Stream::Unix(inner) => inner.read(buffer),
-            Stream::Secret(inner) => inner.read(buffer),
-        }
-    }
+            /// Gives the session what comes from the server, or says that nothing more will come.
+            $($async)? fn feed(&mut self) -> io::Result<bool> {
+                let mut bytes = Vec::new();
+                let count = $wait!(self.socket.receive(&mut bytes))?;
+                if let Some(session) = &mut self.session {
+                    session.feed(&bytes)?;
+                }
+                Ok(count > 0)
+            }
 
-    pub(crate) fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
-        match self {
-            Stream::Tcp(inner) => inner.write_all(bytes),
-            Stream::Unix(inner) => inner.write_all(bytes),
-            Stream::Secret(inner) => inner.write_all(bytes),
-        }
-    }
+            /// Adds what it reads to `input`, and says how much that was: 0 at the end.
+            pub(crate) $($async)? fn receive(&mut self, input: &mut Vec<u8>) -> io::Result<usize> {
+                if self.session.is_none() {
+                    return $wait!(self.socket.receive(input));
+                }
+                loop {
+                    if let Some(count) = opened(&mut self.session, input)? {
+                        return Ok(count);
+                    }
+                    if !$wait!(self.feed())? {
+                        // Without the session's own end, somebody else may have cut it off.
+                        return Err(ErrorKind::UnexpectedEof.into());
+                    }
+                }
+            }
 
-    /// Reads what is there already, or None if there is nothing yet.
-    pub(crate) fn read_now(&mut self, buffer: &mut [u8]) -> io::Result<Option<usize>> {
-        either!(&*self, inner => inner.set_nonblocking(true)?);
-        let outcome = self.read(buffer);
-        either!(&*self, inner => inner.set_nonblocking(false)?);
-        match outcome {
-            Ok(count) => Ok(Some(count)),
-            Err(error) if error.kind() == ErrorKind::WouldBlock => Ok(None),
-            Err(error) => Err(error),
-        }
-    }
+            /// Reads what is there already, or gives None if there is nothing yet.
+            pub(crate) fn receive_now(&mut self, input: &mut Vec<u8>) -> io::Result<Option<usize>> {
+                if self.session.is_none() {
+                    return self.socket.receive_now(input);
+                }
+                loop {
+                    if let Some(count) = opened(&mut self.session, input)? {
+                        return Ok(Some(count));
+                    }
+                    let mut bytes = Vec::new();
+                    match self.socket.receive_now(&mut bytes)? {
+                        None => return Ok(None),
+                        Some(0) => return Err(ErrorKind::UnexpectedEof.into()),
+                        Some(_) => {}
+                    }
+                    if let Some(session) = &mut self.session {
+                        session.feed(&bytes)?;
+                    }
+                }
+            }
 
-    pub(crate) fn shut_down(&mut self) {
-        match self {
-            Stream::Secret(inner) => inner.shut_down(),
-            plain => {
-                let _ = either!(plain, inner => inner.shutdown(Shutdown::Both));
+            pub(crate) $($async)? fn send(&mut self, bytes: &[u8]) -> io::Result<()> {
+                if self.session.is_none() {
+                    return $wait!(self.socket.send(bytes));
+                }
+                for part in bytes.chunks(RECORD_SIZE) {
+                    if let Some(session) = &mut self.session {
+                        session.write(part)?;
+                    }
+                    $wait!(self.flush())?;
+                }
+                Ok(())
+            }
+
+            pub(crate) fn set_read_timeout(&mut self, timeout: Option<Duration>) -> io::Result<()> {
+                self.socket.set_read_timeout(timeout)
+            }
+
+            /// Says goodbye if that is possible at once.
+            pub(crate) fn shut_down(&mut self) {
+                let mut last = Vec::new();
+                if let Some(session) = &mut self.session {
+                    session.end();
+                    last = drained(session);
+                }
+                self.socket.hang_up(&last);
             }
         }
-    }
+
+        impl Drop for Stream {
+            fn drop(&mut self) {
+                if self.session.is_some() {
+                    self.shut_down();
+                }
+            }
+        }
+    };
 }
 
-/// Tries each of the host's addresses in turn.
-fn reach(address: &str, timeout: Option<Duration>) -> Result<TcpStream> {
-    let timeout = match timeout {
-        Some(timeout) => timeout,
-        None => return Ok(TcpStream::connect(address)?),
-    };
-    let mut last = Error::Address("the host has no address");
-    for address in address.to_socket_addrs()? {
-        match TcpStream::connect_timeout(&address, timeout) {
-            Ok(stream) => return Ok(stream),
-            Err(error) => last = Error::Io(error),
-        }
-    }
-    Err(last)
-}
+pub(crate) use stream;
+
+stream!(now);

@@ -2,10 +2,9 @@
 
 #![dialect(Rust)]
 
-use crate::error::{Error, Result};
+use crate::error::Result;
 use std::fmt;
-use std::io::{self, ErrorKind, Read, Write};
-use std::net::{Shutdown, TcpStream};
+use std::io;
 
 /// Whom to trust and who to be.
 pub trait Tls: fmt::Debug + Send + Sync {
@@ -31,98 +30,36 @@ pub trait Session: Send {
 }
 
 /// About as much as TLS puts into one record.
-const SIZE: usize = 16 * 1024;
+pub(crate) const RECORD_SIZE: usize = 16 * 1024;
 
-/// A socket whose bytes are encrypted.
-pub(crate) struct Secret {
-    pub(crate) socket: TcpStream,
-    session: Box<dyn Session>,
-}
-
-impl Secret {
-    /// Shakes hands. Each wait for the server takes as long as the socket's timeout at most.
-    pub(crate) fn connect(socket: TcpStream, tls: &dyn Tls, address: &str) -> Result<Secret> {
-        let mut secret = Secret { socket, session: tls.start(host_of(address))? };
-        loop {
-            let outcome = secret.session.shake();
-            // If it failed, this tells the server why.
-            let sent = secret.flush();
-            if outcome? {
-                sent?;
-                return Ok(secret);
-            }
-            sent?;
-            if !secret.receive()? {
-                return Err(Error::Tls("the server closed the connection during the handshake".to_string()));
-            }
+/// All that the session has for the server.
+pub(crate) fn drained(session: &mut Box<dyn Session>) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    let mut buffer = [0; RECORD_SIZE];
+    loop {
+        let count = session.drain(&mut buffer);
+        if count == 0 {
+            return bytes;
         }
-    }
-
-    /// Feeds the session, or says that nothing more will come.
-    fn receive(&mut self) -> io::Result<bool> {
-        let mut buffer = [0; SIZE];
-        loop {
-            match self.socket.read(&mut buffer) {
-                Ok(0) => return Ok(false),
-                Ok(count) => {
-                    self.session.feed(&buffer[..count])?;
-                    return Ok(true);
-                }
-                Err(error) if error.kind() == ErrorKind::Interrupted => {}
-                Err(error) => return Err(error),
-            }
-        }
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        let mut buffer = [0; SIZE];
-        loop {
-            let count = self.session.drain(&mut buffer);
-            if count == 0 {
-                return Ok(());
-            }
-            self.socket.write_all(&buffer[..count])?;
-        }
-    }
-
-    pub(crate) fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        loop {
-            if let Some(count) = self.session.read(buffer)? {
-                return Ok(count);
-            }
-            if !self.receive()? {
-                // Without the session's own end, somebody else may have cut it off.
-                return Err(ErrorKind::UnexpectedEof.into());
-            }
-        }
-    }
-
-    pub(crate) fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
-        for part in bytes.chunks(SIZE) {
-            self.session.write(part)?;
-            self.flush()?;
-        }
-        Ok(())
-    }
-
-    /// Says goodbye if that is possible at once.
-    pub(crate) fn shut_down(&mut self) {
-        self.session.end();
-        if self.socket.set_nonblocking(true).is_ok() {
-            let _ = self.flush();
-        }
-        let _ = self.socket.shutdown(Shutdown::Both);
+        bytes.extend_from_slice(&buffer[..count]);
     }
 }
 
-impl Drop for Secret {
-    fn drop(&mut self) {
-        self.shut_down();
+/// Adds what the session has decrypted to `input`, and says how much that was, as `Session::read` does.
+pub(crate) fn opened(session: &mut Option<Box<dyn Session>>, input: &mut Vec<u8>) -> io::Result<Option<usize>> {
+    let mut buffer = [0; RECORD_SIZE];
+    let count = match session {
+        Some(session) => session.read(&mut buffer)?,
+        None => None,
+    };
+    if let Some(count) = count {
+        input.extend_from_slice(&buffer[..count]);
     }
+    Ok(count)
 }
 
 /// The host of `host:port`, without an IPv6 address's brackets.
-fn host_of(address: &str) -> &str {
+pub(crate) fn host_of(address: &str) -> &str {
     let host = match address.rsplit_once(':') {
         Some((host, _)) => host,
         None => address,

@@ -1,11 +1,12 @@
 //! A Redis client.
 //!
 //! `Client` is one connection, `Pool` shares several between threads, `Cluster` talks to a whole cluster, `Cached`
-//! remembers replies, `Subscriber` receives published messages, and `Debugger` steps through Lua scripts. `Commands` has a method for each
-//! command, and `Pipeline` sends several together.
+//! remembers replies, `Subscriber` receives published messages, and `Debugger` steps through Lua scripts. `Commands`
+//! has a method for each command, and `Pipeline` sends several together. `asynchronous` has the same for async code.
 
 #![dialect(Rust)]
 
+pub mod asynchronous;
 mod cache;
 mod choices;
 mod client;
@@ -31,12 +32,15 @@ mod scan;
 mod scan_all;
 mod script;
 mod sentinel;
+mod shape;
 mod slot;
+mod socket;
 mod stream;
 mod subscriber;
 mod table;
 mod tls;
 mod value;
+mod wait;
 
 pub use cache::Cached;
 pub use choices::*;

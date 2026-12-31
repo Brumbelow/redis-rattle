@@ -2,6 +2,7 @@
 
 #![dialect(Rust)]
 
+use crate::asynchronous::{Cached, Client, Cluster, Query};
 use crate::choices::*;
 use crate::command::{Argument, Command, cmd};
 use crate::connection::Connection;
@@ -14,8 +15,28 @@ use crate::pipeline::Pipeline;
 use crate::value::Value;
 use std::collections::BTreeMap;
 
-/// Declares each command once, for connections, which read its reply, and for pipelines, which add it. The names in
-/// brackets are types that the caller picks for the reply.
+/// The commands as methods of one async type. They are in no trait, as proving a trait with so many methods takes far
+/// more memory than proving the methods.
+macro_rules! async_commands {
+    ($client:ident; $(
+        $(#[$note:meta])*
+        fn $name:ident $([$($out:ident)*])? <$($kind:ident),*>($($argument:ident: $type:ty),*) -> $reply:ty =
+            $command:expr;
+    )*) => {
+        impl $client {
+            $($(#[$note])*
+            pub fn $name<$($($out: FromValue,)*)? $($kind: Argument),*>(
+                &mut self,
+                $($argument: $type),*
+            ) -> Query<'_, $reply> {
+                Query::new(self, $command)
+            })*
+        }
+    };
+}
+
+/// Declares each command once, for both kinds of connection, which read its reply, and for pipelines, which add it. The
+/// names in brackets are types that the caller picks for the reply.
 macro_rules! commands {
     ($(#[$about:meta])* trait $trait:ident; $(
         $(#[$note:meta])*
@@ -35,6 +56,19 @@ macro_rules! commands {
 
         impl<C: Connection> $trait for C {}
 
+        async_commands! {
+            Client;
+            $($(#[$note])* fn $name $([$($out)*])? <$($kind),*>($($argument: $type),*) -> $reply = $command;)*
+        }
+        async_commands! {
+            Cluster;
+            $($(#[$note])* fn $name $([$($out)*])? <$($kind),*>($($argument: $type),*) -> $reply = $command;)*
+        }
+        async_commands! {
+            Cached;
+            $($(#[$note])* fn $name $([$($out)*])? <$($kind),*>($($argument: $type),*) -> $reply = $command;)*
+        }
+
         impl Pipeline {
             $($(#[$note])*
             pub fn $name<$($kind: Argument),*>(&mut self, $($argument: $type),*) -> &mut Pipeline {
@@ -44,7 +78,7 @@ macro_rules! commands {
     };
 }
 
-pub(crate) use commands;
+pub(crate) use {async_commands, commands};
 
 commands! {
     /// The commands of everything that is connected to Redis.

@@ -1,0 +1,290 @@
+//! What a client knows of a cluster, and how it reads what the nodes say.
+
+#![dialect(Rust)]
+
+use crate::command::Command;
+use crate::error::{Error, Result};
+use crate::from_value::FromValue;
+use crate::options::{Address, Options};
+use crate::slot::{SLOTS, slot};
+use crate::table::Table;
+use crate::value::Value;
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
+
+/// How often a command follows the cluster to another node or waits for it.
+pub(crate) const MOST_TRIES: usize = 16;
+/// The first wait. Each one after it is longer by as much.
+const PAUSE: Duration = Duration::from_millis(20);
+
+pub(crate) fn delay(attempt: usize) -> Duration {
+    PAUSE.saturating_mul(attempt as u32)
+}
+
+pub(crate) struct Shape {
+    pub(crate) table: Table,
+    shards: Vec<Shard>,
+    /// Each slot's place in `shards`.
+    slots: Vec<Option<usize>>,
+    pub(crate) reads_replicas: bool,
+    /// The slots that WATCH was used on since the last transaction, and the addresses of their nodes.
+    pub(crate) watched: BTreeMap<u16, String>,
+    /// Counts up, so that nodes take turns where any would do.
+    turn: usize,
+}
+
+/// The addresses of nodes that have the same slots.
+pub(crate) struct Shard {
+    pub(crate) master: String,
+    replicas: Vec<String>,
+}
+
+/// What a node's error asks for.
+pub(crate) enum Redirect {
+    Moved(u16, String),
+    Ask(String),
+    Wait,
+    /// The node doesn't serve the slot, and the cluster's shape may be out of date.
+    Down,
+}
+
+/// Where a command runs.
+pub(crate) enum Request {
+    One,
+    Shards,
+    Nodes,
+    /// On each node that has some of its keys.
+    Split,
+    Special,
+}
+
+impl Shape {
+    pub(crate) fn new(table: Table) -> Shape {
+        Shape { table, shards: Vec::new(), slots: Vec::new(), reads_replicas: false, watched: BTreeMap::new(), turn: 0 }
+    }
+
+    /// Reads CLUSTER SLOTS: the first slot, the last one, the master and then the replicas.
+    pub(crate) fn learn(&mut self, asked: &str, ranges: Vec<Vec<Value>>) -> Result<()> {
+        let mut shards: Vec<Shard> = Vec::new();
+        let mut slots = vec![None; SLOTS as usize];
+        for range in ranges {
+            let mut fields = range.into_iter();
+            let (first, last, master) = match (fields.next(), fields.next(), fields.next()) {
+                (Some(first), Some(last), Some(master)) => {
+                    (u16::from_value(first)?, u16::from_value(last)?, node_address(asked, master)?)
+                }
+                _ => return Err(Error::Type("a range of slots")),
+            };
+            let place = match shards.iter().position(|shard| shard.master == master) {
+                Some(place) => place,
+                None => {
+                    let mut replicas = Vec::new();
+                    for replica in fields {
+                        replicas.push(node_address(asked, replica)?);
+                    }
+                    shards.push(Shard { master, replicas });
+                    shards.len() - 1
+                }
+            };
+            for slot in first..=last {
+                match slots.get_mut(slot as usize) {
+                    Some(slot) => *slot = Some(place),
+                    None => return Err(Error::Type("a slot")),
+                }
+            }
+        }
+        self.shards = shards;
+        self.slots = slots;
+        Ok(())
+    }
+
+    pub(crate) fn masters(&self) -> Vec<String> {
+        self.shards.iter().map(|shard| shard.master.clone()).collect()
+    }
+
+    pub(crate) fn replicas(&self) -> Vec<String> {
+        self.shards.iter().flat_map(|shard| shard.replicas.iter().cloned()).collect()
+    }
+
+    pub(crate) fn is_replica(&self, address: &str) -> bool {
+        self.shards.iter().any(|shard| shard.replicas.iter().any(|it| it == address))
+    }
+
+    pub(crate) fn shard_of(&self, slot: u16) -> Option<&Shard> {
+        self.shards.get((*self.slots.get(slot as usize)?)?)
+    }
+
+    pub(crate) fn any_master(&mut self) -> Result<String> {
+        if self.shards.is_empty() {
+            return Err(Error::Cluster("no node has any slots"));
+        }
+        self.turn = self.turn.wrapping_add(1);
+        Ok(self.shards[self.turn % self.shards.len()].master.clone())
+    }
+
+    pub(crate) fn master_or_any(&mut self, slot: Option<u16>) -> Result<String> {
+        match slot {
+            Some(slot) => match self.shard_of(slot) {
+                Some(shard) => Ok(shard.master.clone()),
+                None => Err(Error::Cluster("no node has the key's slot")),
+            },
+            None => self.any_master(),
+        }
+    }
+
+    /// The node for a command: its slot's master, or for a command that only reads, perhaps a replica.
+    pub(crate) fn node_for(&mut self, command: &Command, slot: Option<u16>) -> Result<String> {
+        let only_reads = match self.table.find(command) {
+            Some(traits) => traits.has_flag("readonly"),
+            None => false,
+        };
+        if let (true, true, Some(slot)) = (self.reads_replicas, only_reads, slot) {
+            if self.watched.contains_key(&slot) {
+                // What is read here is meant to be what was there when WATCH ran, or newer.
+                return self.master_or_any(Some(slot));
+            }
+            self.turn = self.turn.wrapping_add(1);
+            if let Some(shard) = self.shard_of(slot) {
+                if !shard.replicas.is_empty() {
+                    return Ok(shard.replicas[self.turn % shard.replicas.len()].clone());
+                }
+            }
+        }
+        self.master_or_any(slot)
+    }
+
+    pub(crate) fn move_slot(&mut self, slot: u16, master: String) {
+        let place = match self.shards.iter().position(|shard| shard.master == master) {
+            Some(place) => place,
+            None => {
+                self.shards.push(Shard { master, replicas: Vec::new() });
+                self.shards.len() - 1
+            }
+        };
+        if let Some(slot) = self.slots.get_mut(slot as usize) {
+            *slot = Some(place);
+        }
+    }
+
+    pub(crate) fn request_policy(&self, command: &Command) -> Request {
+        let traits = match self.table.find(command) {
+            Some(traits) => traits,
+            None => return Request::One,
+        };
+        match traits.tip("request_policy") {
+            Some("all_shards") => Request::Shards,
+            Some("all_nodes") => Request::Nodes,
+            // Redis would have MSETNX split too, but then one node could set its keys while another doesn't.
+            Some("multi_shard") if command.word(0) != "MSETNX" => {
+                let slots: BTreeSet<u16> =
+                    traits.fixed_keys(command).into_iter().map(|place| slot(&command.words()[place])).collect();
+                if slots.len() > 1 { Request::Split } else { Request::One }
+            }
+            Some("special") => Request::Special,
+            _ => Request::One,
+        }
+    }
+}
+
+pub(crate) fn at(options: &Options, address: &str) -> Options {
+    Options { address: Address::Tcp(address.to_string()), ..options.clone() }
+}
+
+fn host_of(address: &str) -> &str {
+    match address.rsplit_once(':') {
+        Some((host, _)) => host,
+        None => address,
+    }
+}
+
+/// An IPv6 address needs brackets in front of a port.
+fn join(host: &str, port: &str) -> String {
+    if host.contains(':') && !host.starts_with('[') { format!("[{host}]:{port}") } else { format!("{host}:{port}") }
+}
+
+/// Reads a node of CLUSTER SLOTS. One without a host has that of the node that was asked.
+fn node_address(asked: &str, node: Value) -> Result<String> {
+    let mut fields = Vec::<Value>::from_value(node)?.into_iter();
+    match (fields.next(), fields.next()) {
+        (Some(host), Some(port)) => {
+            let host = Option::<String>::from_value(host)?.unwrap_or_default();
+            let port = u16::from_value(port)?.to_string();
+            Ok(join(if host.is_empty() || host == "?" { host_of(asked) } else { &host }, &port))
+        }
+        _ => Err(Error::Type("a cluster's node")),
+    }
+}
+
+/// Reads an error such as `MOVED 3999 127.0.0.1:6381`.
+pub(crate) fn redirect(asked: &str, error: &Error) -> Option<Redirect> {
+    let message = match error {
+        Error::Redis(message) => message,
+        _ => return None,
+    };
+    let mut words = message.split(' ');
+    let kind = words.next()?;
+    match kind {
+        "TRYAGAIN" => return Some(Redirect::Wait),
+        "CLUSTERDOWN" => return Some(Redirect::Down),
+        "MOVED" | "ASK" => {}
+        _ => return None,
+    }
+    let slot = words.next()?.parse::<u16>().ok()?;
+    let (host, port) = words.next()?.rsplit_once(':')?;
+    let address = join(if host.is_empty() { host_of(asked) } else { host }, port);
+    Some(if kind == "ASK" { Redirect::Ask(address) } else { Redirect::Moved(slot, address) })
+}
+
+/// Makes one reply of several nodes', as the command's response policy says.
+pub(crate) fn combine(replies: Vec<Value>, policy: Option<&str>) -> Result<Value> {
+    let numbers = |replies: Vec<Value>| -> Result<Vec<i64>> {
+        let mut numbers = Vec::new();
+        for reply in replies {
+            numbers.push(i64::from_value(reply)?);
+        }
+        Ok(numbers)
+    };
+    match policy {
+        Some("agg_sum") => Ok(Value::Integer(numbers(replies)?.into_iter().sum())),
+        Some("agg_min") => Ok(Value::Integer(numbers(replies)?.into_iter().min().unwrap_or(0))),
+        Some("agg_max") => Ok(Value::Integer(numbers(replies)?.into_iter().max().unwrap_or(0))),
+        Some("agg_logical_and") => logical(replies, |a, b| a && b),
+        Some("agg_logical_or") => logical(replies, |a, b| a || b),
+        Some(_) => match replies.into_iter().next() {
+            Some(reply) => Ok(reply),
+            None => Ok(Value::Null),
+        },
+        // Lists such as that of `keys` become one list.
+        None => {
+            let mut all = Vec::new();
+            for reply in replies {
+                match reply {
+                    Value::Array(items) | Value::Set(items) => all.extend(items),
+                    reply => return Ok(reply),
+                }
+            }
+            Ok(Value::Array(all))
+        }
+    }
+}
+
+/// Combines truth values, or lists of them by their places.
+fn logical(replies: Vec<Value>, both: fn(bool, bool) -> bool) -> Result<Value> {
+    let mut all: Option<Vec<bool>> = None;
+    let mut is_list = true;
+    for reply in replies {
+        let items = match reply {
+            Value::Array(items) => Vec::<bool>::from_value(Value::Array(items))?,
+            reply => {
+                is_list = false;
+                vec![bool::from_value(reply)?]
+            }
+        };
+        all = Some(match all {
+            Some(all) => all.into_iter().zip(items).map(|(a, b)| both(a, b)).collect(),
+            None => items,
+        });
+    }
+    let mut numbers: Vec<Value> = all.unwrap_or_default().into_iter().map(|is| Value::Integer(is as i64)).collect();
+    if is_list { Ok(Value::Array(numbers)) } else { Ok(numbers.pop().unwrap_or(Value::Null)) }
+}

@@ -1,0 +1,126 @@
+//! The same client for async code. Its types have the names and the methods of those outside, and each method that
+//! talks to the server is `async`. The commands are methods of `Client`, `Cluster` and
+//! `Cached` themselves. A `Pipeline` is the same one, with `query_async` and the like. Lua scripts are only debugged by
+//! the blocking `Debugger`.
+//!
+//! Any executor can run its futures. `block_on` is one, for a single thread, and `join_all` runs several at once there.
+//! One thread of the library's own waits for every socket, and each new connection takes a thread until it is made.
+//!
+//! A future can be dropped at any time, as `timeout` does. A command may then have run or not. If its reply is still to
+//! come, the connection is closed, so nobody else gets that.
+
+#![dialect(Rust)]
+
+mod epoll;
+mod permits;
+mod reactor;
+mod run;
+mod socket;
+
+pub use run::{block_on, join_all, sleep, timeout};
+
+use crate::cache::{Memory, cache};
+use crate::choices::{Expiry, ScanOptions, SetOptions, When};
+use crate::client::{client, is_timeout, is_unknown};
+use crate::cluster::cluster;
+use crate::command::{Argument, Command, Effect, Wait, cmd};
+use crate::commands::login;
+use crate::connection::accept;
+use crate::encode::encode;
+use crate::error::{Error, Result};
+use crate::from_value::FromValue;
+use crate::ledger::Ledger;
+use crate::monitor::{Monitored, monitor};
+use crate::options::{Address, Options, Protocol};
+use crate::parse::parse;
+use crate::pool::{locked, pool};
+use crate::scan::{Scan, Scanner};
+use crate::scan_all::scan_all;
+use crate::script::script;
+use crate::sentinel::sentinel;
+use crate::shape::{MOST_TRIES, Redirect, Request, Shape, at, combine, delay, redirect};
+use crate::slot::slot;
+use crate::stream::stream;
+use crate::subscriber::{Message, News, subscriber, words};
+use crate::table::Table;
+use crate::tls::{RECORD_SIZE, Session, drained, host_of, opened};
+use crate::value::Value;
+use crate::wait::later;
+use permits::Permits;
+use run::sleep as pause;
+use socket::Socket;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::future::Future;
+use std::io::{self, ErrorKind};
+use std::marker::PhantomData;
+use std::ops::{Deref, DerefMut};
+use std::pin::Pin;
+use std::sync::Mutex;
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
+
+/// A command and then its reply. It is sent when this is first polled.
+pub struct Query<'a, T> {
+    future: Pin<Box<dyn Future<Output = Result<Value>> + Send + 'a>>,
+    kind: PhantomData<fn() -> T>,
+}
+
+impl<'a, T> Query<'a, T> {
+    pub(crate) fn new<C: Connection>(connection: &'a mut C, command: Command) -> Query<'a, T> {
+        Query { future: Box::pin(ask(connection, command)), kind: PhantomData }
+    }
+}
+
+async fn ask<C: Connection>(connection: &mut C, command: Command) -> Result<Value> {
+    connection.command(&command).await
+}
+
+impl<T> Unpin for Query<'_, T> {}
+
+impl<T: FromValue> Future for Query<'_, T> {
+    type Output = Result<T>;
+
+    fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Result<T>> {
+        self.future.as_mut().poll(context).map(|reply| T::from_value(reply?))
+    }
+}
+
+pub trait Connection: Send {
+    /// Sends the commands together. Each reply is in its command's place, and may be a `Value::Error`.
+    fn pipeline(&mut self, commands: &[Command]) -> impl Future<Output = Result<Vec<Value>>> + Send;
+
+    /// Runs the commands as one transaction. None means that a key under `watch` has changed, so nothing ran.
+    fn transaction(&mut self, commands: &[Command]) -> impl Future<Output = Result<Option<Vec<Value>>>> + Send;
+
+    fn command(&mut self, command: &Command) -> impl Future<Output = Result<Value>> + Send {
+        async move {
+            match self.pipeline(std::slice::from_ref(command)).await?.pop() {
+                Some(reply) => accept(reply),
+                None => Err(Error::Closed),
+            }
+        }
+    }
+
+    /// Sends one command and reads its reply as a `T`.
+    fn query<T: FromValue>(&mut self, command: &Command) -> impl Future<Output = Result<T>> + Send {
+        async move { T::from_value(self.command(command).await?) }
+    }
+}
+
+stream!(later async);
+client!(later async);
+pool!(later async);
+sentinel!(later async);
+cluster!(later async);
+cache!(later async);
+subscriber!(later async);
+monitor!(later async);
+script!(later async);
+scan_all!(later async);
+
+impl<C: Connection, T: FromValue> Everything<'_, C, T> {
+    /// The next item, or None after the last.
+    pub async fn next(&mut self) -> Option<Result<T>> {
+        self.advance().await
+    }
+}

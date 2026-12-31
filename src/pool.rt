@@ -1,4 +1,4 @@
-//! Connections that threads share.
+//! Connections that several callers share.
 
 #![dialect(Rust)]
 
@@ -6,117 +6,141 @@ use crate::client::Client;
 use crate::error::{Error, Result};
 use crate::options::Options;
 use crate::sentinel::Sentinel;
+use crate::wait::now;
 use std::ops::{Deref, DerefMut};
 use std::sync::{Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-pub struct Pool {
-    options: Options,
-    /// Finds the master, if the options' address isn't the server's.
-    sentinel: Option<(Sentinel, String)>,
-    most: usize,
-    shared: Mutex<Shared>,
+pub(crate) fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    match mutex.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+/// How many more connections may be in use, for threads that wait for one.
+struct Permits {
+    free: Mutex<usize>,
     returned: Condvar,
 }
 
-struct Shared {
-    idle: Vec<Client>,
-    /// How many connections there are, in use or idle.
-    count: usize,
-}
-
-impl Pool {
-    /// Makes connections as they are needed, but never more than `most` at a time.
-    pub fn new(options: Options, most: usize) -> Pool {
-        Pool::with(options, None, most)
+impl Permits {
+    fn new(count: usize) -> Permits {
+        Permits { free: Mutex::new(count), returned: Condvar::new() }
     }
 
-    /// Connects to whichever server is the master by that name. The options' own address isn't used.
-    pub fn of_master(sentinel: Sentinel, name: &str, options: Options, most: usize) -> Pool {
-        Pool::with(options, Some((sentinel, name.to_string())), most)
-    }
-
-    fn with(options: Options, sentinel: Option<(Sentinel, String)>, most: usize) -> Pool {
-        let shared = Mutex::new(Shared { idle: Vec::new(), count: 0 });
-        Pool { options, sentinel, most, shared, returned: Condvar::new() }
-    }
-
-    fn connect(&self) -> Result<Client> {
-        match &self.sentinel {
-            Some((sentinel, name)) => sentinel.master(name, &self.options),
-            None => Client::connect(&self.options),
-        }
-    }
-
-    /// Lends a connection, and waits up to `patience` for one to come back if all are in use.
-    pub fn get(&self, patience: Duration) -> Result<Pooled<'_>> {
+    fn acquire(&self, patience: Duration) -> bool {
         let start = Instant::now();
-        let mut shared = self.lock();
-        loop {
-            while let Some(mut client) = shared.idle.pop() {
-                if client.is_quiet() {
-                    return Ok(Pooled { pool: self, client: Some(client) });
-                }
-                shared.count -= 1;
-            }
-            if shared.count < self.most {
-                // Another thread mustn't wait for this one to connect.
-                shared.count += 1;
-                drop(shared);
-                let mut lent = Pooled { pool: self, client: None };
-                lent.client = Some(self.connect()?);
-                return Ok(lent);
-            }
+        let mut free = locked(&self.free);
+        while *free == 0 {
             let waited = start.elapsed();
             if waited >= patience {
-                return Err(Error::Busy);
+                return false;
             }
-            shared = match self.returned.wait_timeout(shared, patience - waited) {
-                Ok((shared, _)) => shared,
+            free = match self.returned.wait_timeout(free, patience - waited) {
+                Ok((free, _)) => free,
                 Err(poisoned) => poisoned.into_inner().0,
             };
         }
+        *free -= 1;
+        true
     }
 
-    fn lock(&self) -> MutexGuard<'_, Shared> {
-        match self.shared.lock() {
-            Ok(shared) => shared,
-            Err(poisoned) => poisoned.into_inner(),
+    fn release(&self) {
+        *locked(&self.free) += 1;
+        self.returned.notify_one();
+    }
+}
+
+macro_rules! pool {
+    ($wait:ident $($async:ident)?) => {
+        pub struct Pool {
+            options: Options,
+            /// Finds the master, if the options' address isn't the server's.
+            sentinel: Option<(Sentinel, String)>,
+            /// One for each connection that may be in use.
+            permits: Permits,
+            idle: Mutex<Vec<Client>>,
         }
-    }
-}
 
-/// A connection on loan. It goes back when this is dropped, unless it failed or has a reply, a transaction, a
-/// `WATCH` or a changed setting left on it. Such a connection is closed.
-pub struct Pooled<'a> {
-    pool: &'a Pool,
-    /// None only while it is being made.
-    client: Option<Client>,
-}
+        impl Pool {
+            /// Makes connections as they are needed, but never more than `most` at a time.
+            pub fn new(options: Options, most: usize) -> Pool {
+                Pool::with(options, None, most)
+            }
 
-impl Deref for Pooled<'_> {
-    type Target = Client;
+            /// Connects to whichever server is the master by that name. The options' own address isn't used.
+            pub fn of_master(sentinel: Sentinel, name: &str, options: Options, most: usize) -> Pool {
+                Pool::with(options, Some((sentinel, name.to_string())), most)
+            }
 
-    fn deref(&self) -> &Client {
-        self.client.as_ref().expect("a lent connection")
-    }
-}
+            fn with(options: Options, sentinel: Option<(Sentinel, String)>, most: usize) -> Pool {
+                Pool { options, sentinel, permits: Permits::new(most), idle: Mutex::new(Vec::new()) }
+            }
 
-impl DerefMut for Pooled<'_> {
-    fn deref_mut(&mut self) -> &mut Client {
-        self.client.as_mut().expect("a lent connection")
-    }
-}
+            /// Lends a connection, and waits up to `patience` for one to come back if all are in use.
+            pub $($async)? fn get(&self, patience: Duration) -> Result<Pooled<'_>> {
+                if !$wait!(self.permits.acquire(patience)) {
+                    return Err(Error::Busy);
+                }
+                // From here on, dropping it gives the permit back.
+                let mut lent = Pooled { pool: self, client: self.take_idle() };
+                if lent.client.is_none() {
+                    let client = match &self.sentinel {
+                        Some((sentinel, name)) => $wait!(sentinel.master(name, &self.options))?,
+                        None => $wait!(Client::connect(&self.options))?,
+                    };
+                    lent.client = Some(client);
+                }
+                Ok(lent)
+            }
 
-impl Drop for Pooled<'_> {
-    fn drop(&mut self) {
-        let client = self.client.take();
-        let mut shared = self.pool.lock();
-        match client {
-            Some(client) if client.is_as_new() => shared.idle.push(client),
-            _ => shared.count -= 1,
+            /// An idle connection that is still up. Those that aren't are closed.
+            fn take_idle(&self) -> Option<Client> {
+                loop {
+                    let mut client = locked(&self.idle).pop()?;
+                    if client.is_quiet() {
+                        return Some(client);
+                    }
+                }
+            }
         }
-        drop(shared);
-        self.pool.returned.notify_one();
-    }
+
+        /// A connection on loan. It goes back when this is dropped, unless it failed or has a reply, a transaction, a
+        /// `WATCH` or a changed setting left on it. Such a connection is closed.
+        pub struct Pooled<'a> {
+            pool: &'a Pool,
+            /// None only while it is being made.
+            client: Option<Client>,
+        }
+
+        impl Deref for Pooled<'_> {
+            type Target = Client;
+
+            fn deref(&self) -> &Client {
+                self.client.as_ref().expect("a lent connection")
+            }
+        }
+
+        impl DerefMut for Pooled<'_> {
+            fn deref_mut(&mut self) -> &mut Client {
+                self.client.as_mut().expect("a lent connection")
+            }
+        }
+
+        impl Drop for Pooled<'_> {
+            fn drop(&mut self) {
+                if let Some(client) = self.client.take() {
+                    if client.is_as_new() {
+                        locked(&self.pool.idle).push(client);
+                    }
+                }
+                self.pool.permits.release();
+            }
+        }
+    };
 }
+
+pub(crate) use pool;
+
+pool!(now);

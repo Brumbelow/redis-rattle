@@ -1,0 +1,97 @@
+//! How many more connections of a pool may be in use, for futures that wait for one.
+
+#![dialect(Rust)]
+
+use crate::asynchronous::reactor::Limit;
+use crate::pool::locked;
+use std::collections::BTreeMap;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Mutex;
+use std::task::{Context, Poll, Waker};
+use std::time::Duration;
+
+pub(crate) struct Permits {
+    queue: Mutex<Queue>,
+}
+
+struct Queue {
+    free: usize,
+    last: u64,
+    /// Who waits, by the order of coming. A waker that is taken out or replaced is dropped after the lock, as that may
+    /// drop a future, which locks it too.
+    waiting: BTreeMap<u64, Waker>,
+}
+
+impl Permits {
+    pub(crate) fn new(count: usize) -> Permits {
+        Permits { queue: Mutex::new(Queue { free: count, last: 0, waiting: BTreeMap::new() }) }
+    }
+
+    /// Whether there was one within that time.
+    pub(crate) fn acquire(&self, patience: Duration) -> Acquire<'_> {
+        Acquire { permits: self, number: None, limit: Limit::new(Some(patience)) }
+    }
+
+    pub(crate) fn release(&self) {
+        locked(&self.queue).free += 1;
+        self.wake_next();
+    }
+
+    fn wake_next(&self) {
+        let next = {
+            let mut queue = locked(&self.queue);
+            if queue.free == 0 { None } else { queue.waiting.pop_first() }
+        };
+        if let Some((_, waker)) = next {
+            waker.wake();
+        }
+    }
+}
+
+pub(crate) struct Acquire<'a> {
+    permits: &'a Permits,
+    /// Its place in the queue, if it had to wait.
+    number: Option<u64>,
+    limit: Limit,
+}
+
+impl Future for Acquire<'_> {
+    type Output = bool;
+
+    fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<bool> {
+        let permits = self.permits;
+        let (_before, is_free) = {
+            let mut queue = locked(&permits.queue);
+            if queue.free > 0 {
+                queue.free -= 1;
+                (self.number.take().and_then(|number| queue.waiting.remove(&number)), true)
+            } else {
+                if self.number.is_none() {
+                    queue.last += 1;
+                    self.number = Some(queue.last);
+                }
+                (self.number.and_then(|number| queue.waiting.insert(number, context.waker().clone())), false)
+            }
+        };
+        if is_free {
+            return Poll::Ready(true);
+        }
+        match self.limit.is_over(context) {
+            Ok(false) => Poll::Pending,
+            _ => Poll::Ready(false),
+        }
+    }
+}
+
+impl Drop for Acquire<'_> {
+    fn drop(&mut self) {
+        if let Some(number) = self.number {
+            let waker = locked(&self.permits.queue).waiting.remove(&number);
+            // It was woken for a permit that it doesn't take.
+            if waker.is_none() {
+                self.permits.wake_next();
+            }
+        }
+    }
+}

@@ -10,16 +10,13 @@ use crate::from_value::FromValue;
 use crate::options::Options;
 use crate::table::Table;
 use crate::value::Value;
+use crate::wait::now;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// A command's words.
 type Words = Vec<Vec<u8>>;
 
-/// The server tells it of each key that changes. News takes a moment to arrive, and a key that expires is only news
-/// once the server has removed it. It needs RESP3 for that, and Redis 7 to know which commands always
-/// answer the same.
-pub struct Cached {
-    client: Client,
+pub(crate) struct Memory {
     table: Table,
     most: usize,
     replies: HashMap<Words, Known>,
@@ -28,7 +25,7 @@ pub struct Cached {
     /// The commands by their numbers, oldest first.
     order: BTreeMap<u64, Words>,
     count: u64,
-    hits: u64,
+    pub(crate) hits: u64,
 }
 
 struct Known {
@@ -37,18 +34,9 @@ struct Known {
     number: u64,
 }
 
-impl Cached {
-    /// Remembers up to `most` replies.
-    pub fn connect(options: &Options, most: usize) -> Result<Cached> {
-        let mut client = Client::connect(options)?;
-        if !client.is_resp3() {
-            return Err(Error::Refused("the server can't tell of changes without RESP3"));
-        }
-        let table = Table::read(&mut client)?;
-        client.query::<()>(&cmd("CLIENT").arg("TRACKING").arg("ON"))?;
-        client.keep_pushes();
-        Ok(Cached {
-            client,
+impl Memory {
+    pub(crate) fn new(table: Table, most: usize) -> Memory {
+        Memory {
             table,
             most,
             replies: HashMap::new(),
@@ -56,16 +44,11 @@ impl Cached {
             order: BTreeMap::new(),
             count: 0,
             hits: 0,
-        })
-    }
-
-    /// How many replies came from memory.
-    pub fn hits(&self) -> u64 {
-        self.hits
+        }
     }
 
     /// The keys of a command whose reply can be remembered.
-    fn keys(&self, command: &Command) -> Option<Vec<Vec<u8>>> {
+    pub(crate) fn keys(&self, command: &Command) -> Option<Vec<Vec<u8>>> {
         let traits = self.table.find(command)?;
         let tips = traits.tips.as_ref()?;
         // TOUCH only reads, but the point of it is to run.
@@ -78,8 +61,9 @@ impl Cached {
         if keys.is_empty() { None } else { Some(keys) }
     }
 
-    fn forget_changed(&mut self) -> Result<()> {
-        for push in self.client.take_pushes()? {
+    /// Forgets what the server's pushes say has changed.
+    pub(crate) fn hear(&mut self, pushes: Vec<Vec<Value>>) -> Result<()> {
+        for push in pushes {
             let mut items = push.into_iter();
             let is_change = match items.next() {
                 Some(kind) => String::from_value(kind)? == "invalidate",
@@ -103,7 +87,7 @@ impl Cached {
         Ok(())
     }
 
-    fn forget_all(&mut self) {
+    pub(crate) fn forget_all(&mut self) {
         self.replies.clear();
         self.readers.clear();
         self.order.clear();
@@ -123,7 +107,7 @@ impl Cached {
         }
     }
 
-    fn remember(&mut self, words: Words, keys: Vec<Vec<u8>>, reply: Value) {
+    pub(crate) fn remember(&mut self, words: Words, keys: Vec<Vec<u8>>, reply: Value) {
         while self.replies.len() >= self.most {
             match self.order.pop_first() {
                 Some((_, oldest)) => self.forget(&oldest),
@@ -138,44 +122,85 @@ impl Cached {
         self.replies.insert(words, Known { reply, keys, number: self.count });
     }
 
-    /// Runs a command whose reply can be remembered.
-    fn recall(&mut self, command: &Command, keys: Vec<Vec<u8>>) -> Result<Vec<Value>> {
-        self.forget_changed()?;
-        if let Some(known) = self.replies.get(command.words()) {
-            self.hits += 1;
-            return Ok(vec![known.reply.clone()]);
-        }
-        let replies = self.client.pipeline(std::slice::from_ref(command))?;
-        // News of a change that came with the reply is read before the next use, and then the reply is forgotten.
-        if let Some(reply) = replies.first() {
-            if !matches!(reply, Value::Error(_)) {
-                self.remember(command.words().to_vec(), keys, reply.clone());
-            }
-        }
-        Ok(replies)
+    pub(crate) fn recall(&mut self, command: &Command) -> Option<Value> {
+        let known = self.replies.get(command.words())?;
+        self.hits += 1;
+        Some(known.reply.clone())
     }
 }
 
-impl Connection for Cached {
-    fn pipeline(&mut self, commands: &[Command]) -> Result<Vec<Value>> {
-        if let [command] = commands {
-            if let Some(keys) = self.keys(command) {
-                return self.recall(command, keys);
-            }
+macro_rules! cache {
+    ($wait:ident $($async:ident)?) => {
+        /// The server tells it of each key that changes. News takes a moment to arrive, and a key that expires is only
+        /// news once the server has removed it. It needs RESP3 for that, and Redis 7 to know which commands always
+        /// answer the same.
+        pub struct Cached {
+            client: Client,
+            memory: Memory,
         }
-        for command in commands {
-            if command.word(0) == "CLIENT" && command.word(1) == "TRACKING" {
-                return Err(Error::Refused("it would no longer be told of changes"));
-            }
-            if command.effect() == Effect::Remembered {
-                // Another database or user would get other replies.
-                self.forget_all();
-            }
-        }
-        self.client.pipeline(commands)
-    }
 
-    fn transaction(&mut self, commands: &[Command]) -> Result<Option<Vec<Value>>> {
-        self.client.transaction(commands)
-    }
+        impl Cached {
+            /// Remembers up to `most` replies.
+            pub $($async)? fn connect(options: &Options, most: usize) -> Result<Cached> {
+                let mut client = $wait!(Client::connect(options))?;
+                if !client.is_resp3() {
+                    return Err(Error::Refused("the server can't tell of changes without RESP3"));
+                }
+                let table = Table::new($wait!(client.query(&cmd("COMMAND")))?)?;
+                $wait!(client.query::<()>(&cmd("CLIENT").arg("TRACKING").arg("ON")))?;
+                client.keep_pushes();
+                Ok(Cached { client, memory: Memory::new(table, most) })
+            }
+
+            /// How many replies came from memory.
+            pub fn hits(&self) -> u64 {
+                self.memory.hits
+            }
+
+            /// Runs a command whose reply can be remembered.
+            $($async)? fn recall(&mut self, command: &Command, keys: Vec<Vec<u8>>) -> Result<Vec<Value>> {
+                self.memory.hear(self.client.take_pushes()?)?;
+                if let Some(reply) = self.memory.recall(command) {
+                    return Ok(vec![reply]);
+                }
+                let replies = $wait!(self.client.pipeline(std::slice::from_ref(command)))?;
+                // News of a change that came with the reply is read before the next use, and then the reply is
+                // forgotten.
+                if let Some(reply) = replies.first() {
+                    if !matches!(reply, Value::Error(_)) {
+                        self.memory.remember(command.words().to_vec(), keys, reply.clone());
+                    }
+                }
+                Ok(replies)
+            }
+        }
+
+        impl Connection for Cached {
+            $($async)? fn pipeline(&mut self, commands: &[Command]) -> Result<Vec<Value>> {
+                if let [command] = commands {
+                    if let Some(keys) = self.memory.keys(command) {
+                        return $wait!(self.recall(command, keys));
+                    }
+                }
+                for command in commands {
+                    if command.word(0) == "CLIENT" && command.word(1) == "TRACKING" {
+                        return Err(Error::Refused("it would no longer be told of changes"));
+                    }
+                    if command.effect() == Effect::Remembered {
+                        // Another database or user would get other replies.
+                        self.memory.forget_all();
+                    }
+                }
+                $wait!(self.client.pipeline(commands))
+            }
+
+            $($async)? fn transaction(&mut self, commands: &[Command]) -> Result<Option<Vec<Value>>> {
+                $wait!(self.client.transaction(commands))
+            }
+        }
+    };
 }
+
+pub(crate) use cache;
+
+cache!(now);
