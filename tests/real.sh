@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Runs a built test against real servers: `real.sh commands`, `cluster`, `sentinel` or `tls`. The servers are its own,
-# on ports from REDIS_PORT on, and end with it. REDIS_SERVER is the program, or else `redis-server`. They load the
-# modules in the folder REDIS_MODULES, if there are any.
+# Runs a built test against real servers: `real.sh commands`, `asynchronous`, `cluster`, `sentinel` or `tls`. The
+# servers are its own, on ports from REDIS_PORT on, and end with it. REDIS_SERVER is the program, or else
+# `redis-server`. They load the modules in the folder REDIS_MODULES, if there are any.
 set -euo pipefail
 test=$1
 server=${REDIS_SERVER:-redis-server}
@@ -58,6 +58,10 @@ case $test in
         'enable-debug-command yes' 'enable-module-command yes' 'repl-diskless-sync-delay 0'
     done
     urls=("redis://127.0.0.1:$first" "$dir/$first/socket" "redis://127.0.0.1:$((first + 1))")
+    ;;
+  asynchronous)
+    start "$first" 'save ""' "unixsocket $dir/$first/socket" 'enable-debug-command yes'
+    urls=("redis://127.0.0.1:$first" "$dir/$first/socket")
     ;;
   cluster)
     for port in $(seq $((first + 10)) $((first + 15))); do

@@ -2,6 +2,7 @@
 
 #![dialect(Rust)]
 
+use redis::asynchronous::{self, block_on};
 use redis::*;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -38,7 +39,8 @@ fn main() {
     // The first one isn't there, so the next is asked.
     let mut watchers = vec![Options::new("127.0.0.1:1")];
     watchers.extend(options[2..].iter().cloned());
-    let sentinel = Sentinel::new(watchers);
+    let sentinel = Sentinel::new(watchers.clone());
+    let later = asynchronous::Sentinel::new(watchers);
     assert!(matches!(sentinel.master_address("none"), Err(Error::Sentinel(_))));
     let plain = Options::new("");
     sentinel.master("main", &plain).unwrap().set("found", "1").unwrap();
@@ -48,6 +50,13 @@ fn main() {
     });
     let pool = Pool::of_master(sentinel.clone(), "main", plain.clone(), 2);
     pool.get(SECOND).unwrap().set("found", "2").unwrap();
+    let later_pool = asynchronous::Pool::of_master(later.clone(), "main", plain.clone(), 2);
+    block_on(async {
+        assert!(matches!(later.master_address("none").await, Err(Error::Sentinel(_))));
+        assert_eq!(later.master("main", &plain).await.unwrap().get("found").await.unwrap(), Some(2));
+        assert!(later.replica("main", &plain).await.unwrap().get::<i64, _>("found").await.unwrap().is_some());
+        later_pool.get(SECOND).await.unwrap().ping().await.unwrap();
+    });
 
     until("a failover starts", || c.sentinel_failover("main").is_ok());
     until("the replica is the master", || {
@@ -61,6 +70,14 @@ fn main() {
             let _ = client.set("found", "3");
         }
         master.get("found").unwrap() == Some(3)
+    });
+    until("the async pool follows", || {
+        block_on(async {
+            if let Ok(mut client) = later_pool.get(SECOND).await {
+                let _ = client.set("found", "4").await;
+            }
+        });
+        master.get("found").unwrap() == Some(4)
     });
     println!("a failover passed");
 

@@ -1,0 +1,360 @@
+//! What only the async client does: many things at once on one thread, and futures that are dropped before they are
+//! done. Arguments: a server's URL and its Unix socket.
+
+#![dialect(Rust)]
+
+use redis::asynchronous::{
+    Cached, Client, Connection, Everything, Lock, Monitor, Pool, Pooled, Scans, Script, Subscriber, block_on,
+    join_all, sleep, timeout,
+};
+use redis::{Error, Flush, Options, Protocol, ScanOptions, Value, cmd, pipe};
+use std::collections::BTreeSet;
+use std::future::Future;
+use std::io::ErrorKind;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+const SECOND: Duration = Duration::from_secs(1);
+
+/// A future of its own type, to run beside others.
+type Task<'a> = Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
+
+fn main() {
+    let arguments: Vec<String> = std::env::args().collect();
+    let options = Options::parse(&arguments[1]).unwrap();
+    for protocol in [Protocol::Resp3, Protocol::Resp2] {
+        let options = Options { protocol, ..options.clone() };
+        block_on(basics(&options));
+        block_on(at_once(&options));
+        block_on(large(&options));
+        block_on(dropped(&options));
+        block_on(late(&options));
+        block_on(pools(&options));
+        threads(&options);
+        block_on(messages(&options));
+        block_on(others(&options));
+        println!("{protocol:?}: passed");
+    }
+    block_on(caches(&options));
+    block_on(sockets(&arguments[2], &options));
+    clock();
+    println!("all async checks passed");
+}
+
+async fn basics(options: &Options) {
+    let mut c = Client::connect(options).await.unwrap();
+    assert_eq!(c.is_resp3(), options.protocol == Protocol::Resp3);
+    c.flushall(Flush::Now).await.unwrap();
+    c.set("a", 1).await.unwrap();
+    assert_eq!(c.incrby("a", 2).await.unwrap(), 3);
+    assert_eq!(c.get::<i64, _>("a").await.unwrap(), Some(3));
+    let borrowed = String::from("b");
+    assert_eq!(c.get::<String, _>(&borrowed).await.unwrap(), None);
+    assert_eq!(c.lpush("a", &["x"]).await.unwrap_err().code(), Some("WRONGTYPE"));
+    assert!(matches!(c.command(&cmd("MULTI")).await, Ok(Value::Status(_))));
+    c.command(&cmd("DISCARD")).await.unwrap();
+    assert!(matches!(c.command(&cmd("SUBSCRIBE").arg("x")).await, Err(Error::Refused(_))));
+
+    let (_, a): ((), i64) = pipe().set("a", 7).get("a").query_async(&mut c).await.unwrap();
+    assert_eq!(a, 7);
+    assert_eq!(pipe().incr("a").execute_async(&mut c).await.unwrap(), vec![Value::Integer(8)]);
+    let mut other = Client::connect(options).await.unwrap();
+    c.watch(&["a"]).await.unwrap();
+    assert_eq!(pipe().incr("a").transaction_async::<(i64,), _>(&mut c).await.unwrap(), Some((9,)));
+    c.watch(&["a"]).await.unwrap();
+    other.set("a", 0).await.unwrap();
+    assert_eq!(pipe().incr("a").transaction_async::<(i64,), _>(&mut c).await.unwrap(), None);
+
+    let nobody = Client::connect(&Options::new("127.0.0.1:1")).await;
+    assert!(matches!(nobody, Err(Error::Io(_))));
+    let nowhere = Client::connect(&Options::new("no port")).await;
+    assert!(matches!(nowhere, Err(Error::Io(_))));
+}
+
+/// All of it runs on one thread, so nobody gets anywhere if one of them holds it up.
+async fn at_once(options: &Options) {
+    let mut tasks: Vec<Task> = Vec::new();
+    for i in 0..50 {
+        tasks.push(Box::pin(async move {
+            let mut c = Client::connect(options).await.unwrap();
+            for round in 0..40 {
+                let word = format!("{i}:{round}");
+                assert_eq!(c.echo::<String, _>(&word).await.unwrap(), word);
+                c.incr("count").await.unwrap();
+            }
+        }));
+    }
+    // Each waits for the one before it.
+    for i in 0..10 {
+        tasks.push(Box::pin(async move {
+            let mut c = Client::connect(options).await.unwrap();
+            let (_, word): (String, String) = c.blpop(&[format!("chain{i}")], 5.0).await.unwrap().unwrap();
+            c.rpush(format!("chain{}", i + 1), &[word]).await.unwrap();
+        }));
+    }
+    tasks.push(Box::pin(async move {
+        sleep(SECOND / 20).await;
+        Client::connect(options).await.unwrap().rpush("chain0", &["done"]).await.unwrap();
+    }));
+    join_all(tasks).await;
+    let mut c = Client::connect(options).await.unwrap();
+    assert_eq!(c.get("count").await.unwrap(), Some(2000));
+    assert_eq!(c.lpop::<String, _>("chain10").await.unwrap(), Some("done".to_string()));
+    c.del(&["count"]).await.unwrap();
+
+    let start = Instant::now();
+    let numbers = join_all((0..200).map(|i| async move { sleep(SECOND / 10).await; i }).collect()).await;
+    assert_eq!(numbers, (0..200).collect::<Vec<i32>>());
+    assert!(start.elapsed() >= SECOND / 10 && start.elapsed() < SECOND);
+    assert!(join_all(Vec::<Task>::new()).await.is_empty());
+}
+
+/// Values that don't fit into the socket's buffers, so that writes have to wait too.
+async fn large(options: &Options) {
+    let mut tasks: Vec<Task> = Vec::new();
+    for i in 0..4_usize {
+        tasks.push(Box::pin(async move {
+            let mut c = Client::connect(options).await.unwrap();
+            let value: Vec<u8> = (0..8_000_000).map(|j: usize| (i + j * 7 + j / 251) as u8).collect();
+            c.set(format!("large{i}"), &value).await.unwrap();
+            assert!(c.get::<Vec<u8>, _>(format!("large{i}")).await.unwrap() == Some(value));
+            c.del(&[format!("large{i}")]).await.unwrap();
+        }));
+    }
+    join_all(tasks).await;
+}
+
+/// The point of all this: a reply never reaches the wrong caller.
+async fn dropped(options: &Options) {
+    let mut c = Client::connect(options).await.unwrap();
+    // It is dropped before it was polled, so nothing was sent.
+    drop(c.get::<String, _>("a"));
+    assert!(c.is_open());
+    assert_eq!(timeout(SECOND / 20, c.blpop::<String, String, _>(&["none"], 9.0)).await.map(|_| ()), None);
+    assert!(!c.is_open());
+    assert!(matches!(c.ping().await, Err(Error::Closed)));
+
+    let mut c = Client::connect(options).await.unwrap();
+    let value = vec![b'x'; 50_000_000];
+    // This one is dropped while the command is only half sent.
+    assert!(timeout(Duration::from_millis(1), c.set("half", &value)).await.is_none());
+    assert!(!c.is_open());
+    assert_eq!(Client::connect(options).await.unwrap().exists(&["half"]).await.unwrap(), 0);
+
+    // Callers that share connections and lose patience at any moment.
+    let pool = Pool::new(options.clone(), 4);
+    let (answered, given_up) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    let mut tasks: Vec<Task> = Vec::new();
+    for i in 0..16_u64 {
+        let (pool, answered, given_up) = (&pool, &answered, &given_up);
+        tasks.push(Box::pin(async move {
+            for round in 0..150_u64 {
+                let word = format!("{i}:{round}");
+                let asks = async {
+                    let mut c = pool.get(SECOND * 5).await.unwrap();
+                    let words: Vec<String> = pipe().echo(&word).echo(&word).query_async(&mut *c).await.unwrap();
+                    assert_eq!(words, vec![word.clone(), word.clone()]);
+                };
+                match timeout(Duration::from_micros((i * 151 + round * 67) % 2500), asks).await {
+                    Some(()) => answered.fetch_add(1, Ordering::Relaxed),
+                    None => given_up.fetch_add(1, Ordering::Relaxed),
+                };
+            }
+        }));
+    }
+    join_all(tasks).await;
+    let (answered, given_up) = (answered.into_inner(), given_up.into_inner());
+    assert!(answered > 100 && given_up > 100, "{answered} answered, {given_up} given up");
+    // No permit was lost on the way.
+    take(&pool, 4).await;
+}
+
+/// Takes that many connections, all at once in use.
+async fn take(pool: &Pool, count: usize) -> Vec<Pooled<'_>> {
+    let mut taken = Vec::new();
+    for _ in 0..count {
+        taken.push(pool.get(SECOND).await.unwrap());
+    }
+    taken
+}
+
+async fn late(options: &Options) {
+    let mut c = Client::connect(&Options { timeout: Some(SECOND * 2 / 5), ..options.clone() }).await.unwrap();
+    // The command's own time comes on top.
+    assert_eq!(c.blpop::<String, String, _>(&["none"], 0.6).await.unwrap(), None);
+    assert!(c.is_open());
+    let start = Instant::now();
+    let slept = c.debug(&["SLEEP", "1.2"]).await;
+    assert!(matches!(slept, Err(Error::Io(error)) if error.kind() == ErrorKind::TimedOut));
+    assert!(start.elapsed() < SECOND);
+    assert!(!c.is_open());
+    let mut patient = Client::connect(&Options { timeout: None, ..options.clone() }).await.unwrap();
+    patient.debug(&["SLEEP", "0.1"]).await.unwrap();
+}
+
+async fn pools(options: &Options) {
+    let pool = Pool::new(options.clone(), 2);
+    let mut first = pool.get(SECOND).await.unwrap();
+    let id = first.client_id().await.unwrap();
+    let second = pool.get(SECOND).await.unwrap();
+    let start = Instant::now();
+    assert!(matches!(pool.get(SECOND / 20).await, Err(Error::Busy)));
+    assert!(start.elapsed() >= SECOND / 20);
+    let mut tasks: Vec<Task> = Vec::new();
+    for _ in 0..5 {
+        tasks.push(Box::pin(async {
+            pool.get(SECOND).await.unwrap().ping().await.unwrap();
+        }));
+    }
+    tasks.push(Box::pin(async move {
+        sleep(SECOND / 20).await;
+        drop(first);
+    }));
+    join_all(tasks).await;
+    assert_eq!(pool.get(SECOND).await.unwrap().client_id().await.unwrap(), id);
+    drop(second);
+
+    // One with something left on it isn't lent again.
+    let mut lent = pool.get(SECOND).await.unwrap();
+    let id = lent.client_id().await.unwrap();
+    lent.watch(&["a"]).await.unwrap();
+    drop(lent);
+    for mut client in take(&pool, 2).await {
+        assert_ne!(client.client_id().await.unwrap(), id);
+    }
+}
+
+/// Each thread has an executor of its own, and they share a pool.
+fn threads(options: &Options) {
+    let pool = Pool::new(options.clone(), 3);
+    thread::scope(|scope| {
+        for i in 0..6 {
+            let pool = &pool;
+            scope.spawn(move || {
+                block_on(async move {
+                    for round in 0..100 {
+                        let word = format!("{i}:{round}");
+                        let mut c = pool.get(SECOND * 5).await.unwrap();
+                        assert_eq!(c.echo::<String, _>(&word).await.unwrap(), word);
+                    }
+                })
+            });
+        }
+    });
+}
+
+async fn messages(options: &Options) {
+    let mut subscriber = Subscriber::connect(options).await.unwrap();
+    subscriber.subscribe(&["news", "more"]).await.unwrap();
+    subscriber.psubscribe(&["n*"]).await.unwrap();
+    subscriber.ping().await.unwrap();
+    assert_eq!(subscriber.next_within(SECOND / 50).await.unwrap(), None);
+    let hears = async {
+        // It gives up again and again, and still misses nothing.
+        let mut heard = 0;
+        while heard < 200 {
+            if let Some(message) = timeout(Duration::from_micros(300), subscriber.next()).await {
+                let message = message.unwrap();
+                assert_eq!(message.payload, vec![b'0' + (heard / 2 % 10) as u8; 40_000]);
+                assert_eq!(message.pattern.is_some(), heard % 2 == 1);
+                heard += 1;
+            }
+        }
+    };
+    let tells = async {
+        let mut c = Client::connect(options).await.unwrap();
+        for i in 0..100 {
+            assert_eq!(c.publish("news", vec![b'0' + i % 10; 40_000]).await.unwrap(), 2);
+        }
+    };
+    let tasks: Vec<Task> = vec![Box::pin(hears), Box::pin(tells)];
+    join_all(tasks).await;
+    subscriber.unsubscribe::<&str>(&[]).await.unwrap();
+    subscriber.reconnect().await.unwrap();
+    let mut c = Client::connect(options).await.unwrap();
+    assert_eq!(c.publish("news", "again").await.unwrap(), 1);
+    assert_eq!(subscriber.next().await.unwrap().payload, b"again");
+}
+
+async fn others(options: &Options) {
+    let mut c = Client::connect(options).await.unwrap();
+    let mut monitor = Monitor::connect(options).await.unwrap();
+    c.set("seen", "1").await.unwrap();
+    let seen = monitor.next(Some(SECOND)).await.unwrap().unwrap();
+    assert_eq!(seen.words, vec![b"SET".to_vec(), b"seen".to_vec(), b"1".to_vec()]);
+    assert_eq!(monitor.next(Some(SECOND / 50)).await.unwrap(), None);
+    drop(monitor);
+
+    let script = Script::load(&mut c, "return {KEYS[1], ARGV[1]}").await.unwrap();
+    let words: Vec<String> = script.run(&mut c, &["k"], &["v"]).await.unwrap();
+    assert_eq!(words, vec!["k".to_string(), "v".to_string()]);
+    c.script_flush(Flush::Now).await.unwrap();
+    let words: Vec<String> = script.run(&mut c, &["k"], &["v"]).await.unwrap();
+    assert_eq!(words.len(), 2);
+
+    let lock = Lock::acquire(&mut c, "lock", SECOND * 5, Duration::ZERO).await.unwrap().unwrap();
+    assert!(Lock::acquire(&mut c, "lock", SECOND, SECOND / 10).await.unwrap().is_none());
+    assert!(lock.extend(&mut c, SECOND / 5).await.unwrap());
+    let next = Lock::acquire(&mut c, "lock", SECOND, SECOND * 2).await.unwrap().unwrap();
+    assert!(!lock.release(&mut c).await.unwrap());
+    assert!(next.release(&mut c).await.unwrap());
+
+    let names: Vec<(String, u32)> = (0..500).map(|i| (format!("scanned{i}"), i)).collect();
+    c.mset(&names).await.unwrap();
+    let mut scan: Everything<'_, Client, String> = c.scan_all(ScanOptions::matching("scanned*"));
+    let mut found = BTreeSet::new();
+    while let Some(name) = scan.next().await {
+        found.insert(name.unwrap());
+    }
+    assert_eq!(found.len(), 500);
+    c.flushall(Flush::Now).await.unwrap();
+}
+
+async fn caches(options: &Options) {
+    let mut c = Client::connect(options).await.unwrap();
+    let mut cached = Cached::connect(options, 10).await.unwrap();
+    c.set("kept", 1).await.unwrap();
+    assert_eq!(cached.get("kept").await.unwrap(), Some(1));
+    assert_eq!(cached.get("kept").await.unwrap(), Some(1));
+    assert_eq!(cached.hits(), 1);
+    c.set("kept", 2).await.unwrap();
+    let start = Instant::now();
+    while cached.get("kept").await.unwrap() != Some(2) {
+        assert!(start.elapsed() < SECOND * 5);
+        sleep(SECOND / 100).await;
+    }
+}
+
+async fn sockets(path: &str, options: &Options) {
+    let mut c = Client::connect(&Options::unix(path)).await.unwrap();
+    c.ping().await.unwrap();
+    let value = vec![b'x'; 3_000_000];
+    c.set("large", &value).await.unwrap();
+    assert!(c.get::<Vec<u8>, _>("large").await.unwrap() == Some(value));
+
+    // The server hangs up.
+    let id = c.client_id().await.unwrap();
+    let mut other = Client::connect(options).await.unwrap();
+    other.client_kill(redis::KillOptions { id: Some(id), ..Default::default() }).await.unwrap();
+    assert!(matches!(c.ping().await, Err(Error::Io(_))));
+    assert!(!c.is_open());
+    // Descriptors that are used again don't get the events of earlier ones.
+    for i in 0..300 {
+        let mut c = Client::connect(options).await.unwrap();
+        assert!(timeout(Duration::from_micros(i * 5), c.blpop::<String, String, _>(&["none"], 9.0)).await.is_none());
+        drop(c);
+        let mut c = Client::connect(options).await.unwrap();
+        assert_eq!(c.echo::<u64, _>(i).await.unwrap(), i);
+    }
+}
+
+fn clock() {
+    let start = Instant::now();
+    assert!(block_on(timeout(SECOND / 20, sleep(SECOND * 60))).is_none());
+    assert!(start.elapsed() >= SECOND / 20 && start.elapsed() < SECOND);
+    // An earlier time than the one that the reactor waits for.
+    block_on(join_all(vec![sleep(SECOND / 5), sleep(SECOND / 100), sleep(Duration::ZERO)]));
+    assert!(start.elapsed() < SECOND);
+}

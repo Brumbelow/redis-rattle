@@ -2,12 +2,78 @@
 
 #![dialect(Rust)]
 
+use redis::asynchronous::{self, block_on};
 use redis::*;
 use std::collections::{BTreeMap, BTreeSet};
 use std::thread;
 use std::time::{Duration, Instant};
+use waited::Waited;
+
+mod waited;
 
 const SECOND: Duration = Duration::from_secs(1);
+
+/// What the checks need of either client for a cluster.
+trait Whole: Connection {
+    fn masters(&self) -> Vec<String>;
+    fn replicas(&self) -> Vec<String>;
+    fn master_of(&self, key: &str) -> Option<String>;
+    fn read_from_replicas(&mut self, is_on: bool);
+    fn ask_node(&mut self, address: &str, command: &Command) -> Result<Value>;
+    fn scan_nodes(&mut self, options: ScanOptions) -> Vec<String>;
+}
+
+impl Whole for Cluster {
+    fn masters(&self) -> Vec<String> {
+        self.masters()
+    }
+
+    fn replicas(&self) -> Vec<String> {
+        self.replicas()
+    }
+
+    fn master_of(&self, key: &str) -> Option<String> {
+        self.master_of(key)
+    }
+
+    fn read_from_replicas(&mut self, is_on: bool) {
+        self.read_from_replicas(is_on)
+    }
+
+    fn ask_node(&mut self, address: &str, command: &Command) -> Result<Value> {
+        self.node(address)?.command(command)
+    }
+
+    fn scan_nodes(&mut self, options: ScanOptions) -> Vec<String> {
+        Cluster::scan_all(self, options).unwrap()
+    }
+}
+
+impl Whole for Waited<asynchronous::Cluster> {
+    fn masters(&self) -> Vec<String> {
+        self.0.masters()
+    }
+
+    fn replicas(&self) -> Vec<String> {
+        self.0.replicas()
+    }
+
+    fn master_of(&self, key: &str) -> Option<String> {
+        self.0.master_of(key)
+    }
+
+    fn read_from_replicas(&mut self, is_on: bool) {
+        self.0.read_from_replicas(is_on)
+    }
+
+    fn ask_node(&mut self, address: &str, command: &Command) -> Result<Value> {
+        block_on(async { asynchronous::Connection::command(self.0.node(address).await?, command).await })
+    }
+
+    fn scan_nodes(&mut self, options: ScanOptions) -> Vec<String> {
+        block_on(asynchronous::Cluster::scan_all(&mut self.0, options)).unwrap()
+    }
+}
 
 struct Node {
     client: Client,
@@ -26,14 +92,23 @@ fn main() {
     println!("commands for a node passed");
 
     let mut cluster = Cluster::open(&[urls[0].as_str()]).unwrap();
+    let mut later = Waited(block_on(asynchronous::Cluster::open(&[urls[0].as_str()])).unwrap());
     whole(&mut cluster);
     grouped(&mut cluster);
     messages(&mut cluster);
     println!("commands for the cluster passed");
+    whole(&mut later);
+    grouped(&mut later);
+    block_on(messages_later(&mut later.0));
+    println!("commands for the cluster passed for an async client");
     moves(&mut nodes, &mut cluster);
     migrates(&mut nodes, &mut cluster);
+    // It still has the old map.
+    block_on(later.0.refresh()).unwrap();
+    moves(&mut nodes, &mut later);
+    migrates(&mut nodes, &mut later);
     println!("a moving slot passed");
-    failovers(&mut nodes, &mut cluster);
+    failovers(&mut nodes, &mut cluster, &mut later);
     println!("failovers passed");
     leaves(&mut nodes);
     coverage(&mut nodes);
@@ -153,14 +228,14 @@ fn single(nodes: &mut [Node]) {
     assert_eq!(c.get::<String, _>("b").unwrap_err().code(), Some("MOVED"));
 }
 
-fn whole(c: &mut Cluster) {
+fn whole<C: Whole>(c: &mut C) {
     assert_eq!((c.masters().len(), c.replicas().len()), (3, 3));
     let names: Vec<String> = (0..300).map(|i| format!("k{i}")).collect();
     for (i, name) in names.iter().enumerate() {
         c.set(name, i).unwrap();
     }
     for address in c.masters() {
-        assert!(c.node(&address).unwrap().dbsize().unwrap() > 50);
+        assert!(i64::from_value(c.ask_node(&address, &cmd("DBSIZE")).unwrap()).unwrap() > 50);
     }
     assert_eq!(c.dbsize().unwrap(), 300);
     let mut asked = names.clone();
@@ -171,7 +246,7 @@ fn whole(c: &mut Cluster) {
     assert_eq!(values, expected);
     let found: BTreeSet<String> = c.keys("k*").unwrap().into_iter().collect();
     assert_eq!(found.len(), 300);
-    let found: Vec<String> = Cluster::scan_all(c, ScanOptions::matching("k1*")).unwrap();
+    let found = c.scan_nodes(ScanOptions::matching("k1*"));
     assert_eq!(found.into_iter().collect::<BTreeSet<String>>().len(), 111);
     assert_eq!(c.exists(&names).unwrap(), 300);
     assert_eq!(c.touch(&asked).unwrap(), 300);
@@ -219,8 +294,8 @@ fn whole(c: &mut Cluster) {
         assert_eq!(value, Some(name[1..].parse::<usize>().unwrap()));
     }
     for address in c.replicas() {
-        let stats = c.node(&address).unwrap().info_of(&["commandstats"]).unwrap();
-        assert!(stats.get("cmdstat_get").is_some());
+        let stats = c.ask_node(&address, &cmd("INFO").arg("commandstats")).unwrap();
+        assert!(String::from_value(stats).unwrap().contains("cmdstat_get:"));
     }
     c.set("k0", "9").unwrap();
     c.read_from_replicas(false);
@@ -230,7 +305,7 @@ fn whole(c: &mut Cluster) {
     assert_eq!(c.randomkey::<String>().unwrap(), None);
 }
 
-fn grouped(c: &mut Cluster) {
+fn grouped<C: Whole>(c: &mut C) {
     let mut all = pipe();
     for i in 0..500 {
         all.set(format!("p{i}"), i).incr(format!("p{i}"));
@@ -268,12 +343,13 @@ fn grouped(c: &mut Cluster) {
     assert!(matches!(pipe().incr("t1").incr("t2").transaction::<(i64, i64), _>(c), Err(Error::Refused(_))));
     let lock = Lock::acquire(c, "lock", SECOND * 5, Duration::ZERO).unwrap().unwrap();
     assert!(lock.release(c).unwrap());
+    c.flushall(Flush::Now).unwrap();
 }
 
-fn watches(c: &mut Cluster) {
+fn watches<C: Whole>(c: &mut C) {
     let address = c.master_of("{v}1").unwrap();
     let mut other = Client::connect(&Options::new(&address)).unwrap();
-    let add = |c: &mut Cluster| pipe().incr("{v}1").transaction::<(i64,), _>(c).unwrap();
+    let add = |c: &mut C| pipe().incr("{v}1").transaction::<(i64,), _>(c).unwrap();
     c.set("{v}1", 1).unwrap();
     c.watch(&["{v}1", "{v}2"]).unwrap();
     assert_eq!(add(c), Some((2,)));
@@ -292,7 +368,7 @@ fn watches(c: &mut Cluster) {
     c.unwatch().unwrap();
     // The connection that watched is cut, so nobody knows what changed.
     c.watch(&["{v}2"]).unwrap();
-    let id = c.node(&address).unwrap().client_id().unwrap();
+    let id = i64::from_value(c.ask_node(&address, &cmd("CLIENT").arg("ID")).unwrap()).unwrap();
     other.client_kill(KillOptions { id: Some(id), ..Default::default() }).unwrap();
     assert_eq!(add(c), None);
     assert_eq!(add(c), Some((5,)));
@@ -310,8 +386,17 @@ fn messages(c: &mut Cluster) {
     }
 }
 
+async fn messages_later(c: &mut asynchronous::Cluster) {
+    for channel in ["one", "two", "three", "four"] {
+        let mut subscriber = c.subscriber(channel).await.unwrap();
+        subscriber.ssubscribe(&[channel]).await.unwrap();
+        assert_eq!(c.spublish(channel, "hi").await.unwrap(), 1);
+        assert_eq!(subscriber.next().await.unwrap().payload, b"hi");
+    }
+}
+
 /// Moves the slot of `{m}` from the node that has it to another one, while it is in use.
-fn moves(nodes: &mut [Node], cluster: &mut Cluster) {
+fn moves<C: Whole>(nodes: &mut [Node], cluster: &mut C) {
     let moving = slot(b"m");
     let address = cluster.master_of("m").unwrap();
     let from = nodes.iter().position(|node| address.ends_with(&format!(":{}", node.port))).unwrap();
@@ -356,10 +441,11 @@ fn moves(nodes: &mut [Node], cluster: &mut Cluster) {
 
     nodes[to].client.cluster_setslot_migrating(moving, &from_id).unwrap();
     nodes[to].client.cluster_setslot_stable(moving).unwrap();
+    cluster.del(&["{m}1", "{m}2", "{m}3", "{m}4"]).unwrap();
 }
 
 /// The same with the server's own migration, which Redis has had since 8.4.
-fn migrates(nodes: &mut [Node], cluster: &mut Cluster) {
+fn migrates<C: Whole>(nodes: &mut [Node], cluster: &mut C) {
     let names = nodes[0].client.command_list().unwrap();
     if !names.iter().any(|name| name == "cluster|migration") {
         return;
@@ -385,28 +471,38 @@ fn migrates(nodes: &mut [Node], cluster: &mut Cluster) {
     cluster.del(&["b", "{b}count"]).unwrap();
 }
 
-fn failovers(nodes: &mut [Node], cluster: &mut Cluster) {
+fn set<C: Whole>(cluster: &mut C, round: i64) {
+    for i in 0..100 {
+        cluster.set(format!("w{i}"), round * 1000 + i).unwrap();
+    }
+}
+
+fn write<C: Whole>(cluster: &mut C, round: i64) {
+    set(cluster, round);
+    for i in 0..100 {
+        assert_eq!(cluster.get(format!("w{i}")).unwrap(), Some(round * 1000 + i));
+    }
+}
+
+fn failovers<A: Whole, B: Whole>(nodes: &mut [Node], cluster: &mut A, later: &mut B) {
     let is_master = |client: &mut Client| client.role().unwrap()[0] == Value::Bytes(b"master".to_vec());
-    let set = |cluster: &mut Cluster, round: i64| {
-        for i in 0..100 {
-            cluster.set(format!("w{i}"), round * 1000 + i).unwrap();
-        }
-    };
-    let write = |cluster: &mut Cluster, round: i64| {
-        set(cluster, round);
-        for i in 0..100 {
-            assert_eq!(cluster.get(format!("w{i}")).unwrap(), Some(round * 1000 + i));
-        }
-    };
     write(cluster, 1);
+    write(later, 10);
     for (i, way) in [ClusterFailover::Default, ClusterFailover::Force].into_iter().enumerate() {
         nodes[i + 3].client.cluster_failover(way).unwrap();
         // It goes on meanwhile. A forced failover doesn't tell the old master, which goes on to take writes for a
         // moment and then loses them.
-        if way == ClusterFailover::Force { set(cluster, 3) } else { write(cluster, 2) }
+        if way == ClusterFailover::Force {
+            set(cluster, 3);
+            set(later, 30);
+        } else {
+            write(cluster, 2);
+            write(later, 20);
+        }
         until("the replica takes over", || is_master(&mut nodes[i + 3].client));
         until("the old master steps down", || !is_master(&mut nodes[i].client));
         write(cluster, i as i64 + 4);
+        write(later, i as i64 + 40);
     }
 
     // And without the old master, which is gone for good.
@@ -417,11 +513,12 @@ fn failovers(nodes: &mut [Node], cluster: &mut Cluster) {
     until("the last replica takes over", || is_master(replica));
     // A connection that was open breaks once, since nobody knows whether the command ran.
     for i in 0..100 {
-        if let Err(error) = cluster.set(format!("w{i}"), 0) {
-            assert!(matches!(error, Error::Io(_)), "{error}");
+        for outcome in [cluster.set(format!("w{i}"), 0), later.set(format!("w{i}"), 0)] {
+            assert!(matches!(outcome, Ok(()) | Err(Error::Io(_))), "{outcome:?}");
         }
     }
     write(cluster, 6);
+    write(later, 60);
 }
 
 fn leaves(nodes: &mut [Node]) {

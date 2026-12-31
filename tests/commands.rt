@@ -3,11 +3,14 @@
 #![dialect(Rust)]
 
 mod newer;
+mod waited;
 
+use redis::asynchronous::{self, block_on};
 use redis::*;
 use std::collections::{BTreeMap, BTreeSet};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
+use waited::Waited;
 
 const SECOND: Duration = Duration::from_secs(1);
 
@@ -39,36 +42,17 @@ fn main() {
         let other = Options { protocol, ..other.clone() };
         let mut client = Client::connect(&options).unwrap();
         assert_eq!(client.is_resp3(), protocol == Protocol::Resp3);
-        client.flushall(Flush::Now).unwrap();
-        strings(&mut client);
-        bits(&mut client);
-        keys(&mut client, &other);
-        hashes(&mut client);
-        lists(&mut client);
-        sets(&mut client);
-        sorted_sets(&mut client);
-        places(&mut client);
-        logs(&mut client);
-        streams(&mut client);
-        scripts(&mut client, &options);
-        pipelines(&mut client);
-        messages(&mut client, &options);
-        connections(&mut client, &options);
-        users(&mut client, &options);
-        server(&mut client);
-        waits(&mut client, &options);
-        scans(&mut client);
-        locks(&mut client);
-        monitors(&mut client, &options);
-        debugs(&mut client, &options);
-        replicas(&mut client, &options, &other);
-        client.flushall(Flush::Now).unwrap();
+        groups(&mut client, &options, &other);
         println!("{protocol:?}: every group passed");
+        groups(&mut Waited(block_on(asynchronous::Client::connect(&options)).unwrap()), &options, &other);
+        println!("{protocol:?}: every group passed for an async client");
     }
     if has_modules {
         // Afterwards, since a server that has had an index looks at each key that is restored, which counts as a use.
         for protocol in [Protocol::Resp3, Protocol::Resp2] {
-            newer::run(&mut Client::connect(&Options { protocol, ..options.clone() }).unwrap());
+            let options = Options { protocol, ..options.clone() };
+            newer::run(&mut Client::connect(&options).unwrap());
+            newer::run(&mut Waited(block_on(asynchronous::Client::connect(&options)).unwrap()));
             println!("{protocol:?}: every newer group passed");
         }
     }
@@ -79,6 +63,33 @@ fn main() {
     thread::sleep(SECOND / 5);
     assert!(Client::connect(&other).is_err());
     println!("all commands passed");
+}
+
+fn groups<C: Connection>(c: &mut C, options: &Options, other: &Options) {
+    c.flushall(Flush::Now).unwrap();
+    strings(c);
+    bits(c);
+    keys(c, other);
+    hashes(c);
+    lists(c);
+    sets(c);
+    sorted_sets(c);
+    places(c);
+    logs(c);
+    streams(c);
+    scripts(c, options);
+    pipelines(c);
+    messages(c, options);
+    connections(c, options);
+    users(c, options);
+    server(c);
+    waits(c, options);
+    scans(c);
+    locks(c);
+    monitors(c, options);
+    debugs(c, options);
+    replicas(c, options, other);
+    c.flushall(Flush::Now).unwrap();
 }
 
 fn some(text: &str) -> Option<String> {
@@ -109,7 +120,7 @@ fn code<T>(outcome: Result<T>) -> String {
     }
 }
 
-fn strings(c: &mut Client) {
+fn strings<C: Connection>(c: &mut C) {
     let none: Option<String> = None;
     c.set("s", "hello").unwrap();
     assert_eq!(c.get("s").unwrap(), some("hello"));
@@ -168,7 +179,7 @@ fn strings(c: &mut Client) {
     assert_eq!(matches, vec![((4, 7), (5, 8), 4)]);
 }
 
-fn bits(c: &mut Client) {
+fn bits<C: Connection>(c: &mut C) {
     c.set("bits", "foobar").unwrap();
     assert_eq!(c.bitcount("bits").unwrap(), 26);
     assert_eq!(c.bitcount_range("bits", 1, 1, Unit::Bytes).unwrap(), 6);
@@ -204,7 +215,7 @@ fn bits(c: &mut Client) {
     assert_eq!(c.bitfield_ro("field", &[BitStep::Get(kind, first)]).unwrap(), vec![Some(255)]);
 }
 
-fn keys(c: &mut Client, other: &Options) {
+fn keys<C: Connection>(c: &mut C, other: &Options) {
     c.flushdb(Flush::Later).unwrap();
     c.set("k", "v").unwrap();
     assert_eq!(c.exists(&["k", "k", "none"]).unwrap(), 2);
@@ -295,7 +306,7 @@ fn place(options: &Options) -> (String, u16) {
     }
 }
 
-fn hashes(c: &mut Client) {
+fn hashes<C: Connection>(c: &mut C) {
     assert_eq!(c.hset("h", &[("a", "1"), ("b", "2")]).unwrap(), 2);
     assert_eq!(c.hset("h", &[("a", "3")]).unwrap(), 0);
     c.hmset("h", &[("c", "x")]).unwrap();
@@ -328,7 +339,7 @@ fn hashes(c: &mut Client) {
     assert_eq!(step, (0, scores(&[("a", 7.25)])));
 }
 
-fn lists(c: &mut Client) {
+fn lists<C: Connection>(c: &mut C) {
     assert_eq!(c.rpush("l", &["b", "c"]).unwrap(), 2);
     assert_eq!(c.lpush("l", &["a"]).unwrap(), 3);
     assert_eq!(c.rpushx("l", &["d"]).unwrap(), 4);
@@ -367,7 +378,7 @@ fn lists(c: &mut Client) {
     assert_eq!(c.brpoplpush("l", "m", 0.0).unwrap(), Some(2));
 }
 
-fn sets(c: &mut Client) {
+fn sets<C: Connection>(c: &mut C) {
     assert_eq!(c.sadd("u", &["a", "b", "c", "a"]).unwrap(), 3);
     assert_eq!(c.sadd("v", &["b", "c", "d"]).unwrap(), 3);
     assert_eq!(c.scard("u").unwrap(), 3);
@@ -393,7 +404,7 @@ fn sets(c: &mut Client) {
     assert_eq!(sorted(c.spop_count("w", 9).unwrap()), list(&["c", "d"]));
 }
 
-fn sorted_sets(c: &mut Client) {
+fn sorted_sets<C: Connection>(c: &mut C) {
     assert_eq!(c.zadd("z", &[(1.0, "a"), (2.5, "b"), (f64::INFINITY, "c")]).unwrap(), 3);
     let options = ZaddOptions { when: When::Existing, only_higher: true, only_lower: false, counts_changed: true };
     assert_eq!(c.zadd_with("z", options, &[(0.5, "a"), (3.0, "b"), (1.0, "new")]).unwrap(), 1);
@@ -469,7 +480,7 @@ fn sorted_sets(c: &mut Client) {
     assert_eq!(c.zremrangebyscore("z", "-inf", "+inf").unwrap(), 1);
 }
 
-fn places(c: &mut Client) {
+fn places<C: Connection>(c: &mut C) {
     let cities = [(13.361389, 38.115556, "Palermo"), (15.087269, 37.502669, "Catania")];
     assert_eq!(c.geoadd("Sicily", When::Always, false, &cities).unwrap(), 2);
     assert_eq!(c.geoadd("Sicily", When::New, true, &cities).unwrap(), 0);
@@ -508,7 +519,7 @@ fn places(c: &mut Client) {
     assert_eq!(c.geosearch("Sicily", search).unwrap().len(), 1);
 }
 
-fn logs(c: &mut Client) {
+fn logs<C: Connection>(c: &mut C) {
     assert!(c.pfadd("p1", &["a", "b", "c"]).unwrap());
     assert!(!c.pfadd("p1", &["a"]).unwrap());
     c.pfadd("p2", &["c", "d"]).unwrap();
@@ -517,7 +528,7 @@ fn logs(c: &mut Client) {
     assert_eq!(c.pfcount(&["p3"]).unwrap(), 4);
 }
 
-fn streams(c: &mut Client) {
+fn streams<C: Connection>(c: &mut C) {
     let entry = |id: &str, value: &str| Entry {
         id: id.to_string(),
         fields: Some(vec![(b"f".to_vec(), value.as_bytes().to_vec())]),
@@ -591,7 +602,7 @@ fn streams(c: &mut Client) {
     assert_eq!(c.xtrim("st", Trim::AboutFrom("0-1".to_string())).unwrap(), 0);
 }
 
-fn scripts(c: &mut Client, options: &Options) {
+fn scripts<C: Connection>(c: &mut C, options: &Options) {
     let give = "return {KEYS[1], ARGV[1], 7}";
     let answer: (String, String, i64) = c.eval(give, &["k"], &["v"]).unwrap();
     assert_eq!(answer, ("k".to_string(), "v".to_string(), 7));
@@ -654,7 +665,7 @@ fn scripts(c: &mut Client, options: &Options) {
     }
 }
 
-fn pipelines(c: &mut Client) {
+fn pipelines<C: Connection>(c: &mut C) {
     c.del(&["pn", "ps"]).unwrap();
     let all: ((), Option<String>, i64, Vec<String>) =
         pipe().set("ps", "x").get("ps").incrby("pn", 5).lrange("none", 0, -1).query(c).unwrap();
@@ -677,7 +688,7 @@ fn pipelines(c: &mut Client) {
     c.command(&cmd("DISCARD")).unwrap();
 }
 
-fn messages(c: &mut Client, options: &Options) {
+fn messages<C: Connection>(c: &mut C, options: &Options) {
     let mut subscriber = Subscriber::connect(options).unwrap();
     subscriber.subscribe(&["news", "sport"]).unwrap();
     subscriber.psubscribe(&["w*"]).unwrap();
@@ -713,7 +724,7 @@ fn messages(c: &mut Client, options: &Options) {
     assert_eq!(subscriber.next_within(SECOND / 20).unwrap(), None);
 }
 
-fn connections(c: &mut Client, options: &Options) {
+fn connections<C: Connection>(c: &mut C, options: &Options) {
     c.ping().unwrap();
     assert_eq!(c.ping_with::<String, _>("hi").unwrap(), "hi");
     assert_eq!(c.echo::<String, _>("ho").unwrap(), "ho");
@@ -759,7 +770,7 @@ fn connections(c: &mut Client, options: &Options) {
     assert!(matches!(victim.ping(), Err(Error::Closed)));
 }
 
-fn users(c: &mut Client, options: &Options) {
+fn users<C: Connection>(c: &mut C, options: &Options) {
     c.acl_setuser("reader", &["on", ">secret", "~r:*", "+get", "+hello", "+auth", "+ping"]).unwrap();
     assert_eq!(c.acl_whoami().unwrap(), "default");
     assert_eq!(sorted(c.acl_users().unwrap()), list(&["default", "reader"]));
@@ -790,7 +801,7 @@ fn users(c: &mut Client, options: &Options) {
     c.acl_save().unwrap();
 }
 
-fn server(c: &mut Client) {
+fn server<C: Connection>(c: &mut C) {
     assert_eq!(c.info().unwrap().get("redis_mode"), Some("standalone"));
     assert_eq!(c.info_of(&["clients"]).unwrap().get("redis_mode"), None);
     c.config_set(&[("latency-monitor-threshold", "1"), ("slowlog-log-slower-than", "0")]).unwrap();
@@ -866,13 +877,13 @@ fn server(c: &mut Client) {
 }
 
 /// The server may take longer than the client's own patience when it was asked to.
-fn waits(c: &mut Client, options: &Options) {
-    let hasty = Options { timeout: Some(SECOND / 5), ..options.clone() };
+fn waits<C: Connection>(c: &mut C, options: &Options) {
+    let hasty = Options { timeout: Some(SECOND / 2), ..options.clone() };
     let mut client = Client::connect(&hasty).unwrap();
     let start = Instant::now();
-    assert_eq!(client.blpop::<String, String, _>(&["nobody"], 0.5).unwrap(), None);
-    assert!(start.elapsed() >= SECOND / 2);
-    let blocks = ReadOptions { block: Some(400), ..Default::default() };
+    assert_eq!(client.blpop::<String, String, _>(&["nobody"], 0.8).unwrap(), None);
+    assert!(start.elapsed() >= SECOND * 4 / 5);
+    let blocks = ReadOptions { block: Some(700), ..Default::default() };
     assert_eq!(client.xread::<String, _, _>(&[("nobody", "$")], blocks).unwrap(), vec![]);
     client.xgroup_create("odd", "block", "$", true).unwrap();
     let read: Vec<(String, Vec<Entry>)> = client.xreadgroup("block", "streams", &[("odd", ">")], blocks).unwrap();
@@ -883,12 +894,12 @@ fn waits(c: &mut Client, options: &Options) {
     assert_eq!(waits.join().unwrap().unwrap(), Some(("somebody".to_string(), 5)));
 
     let mut client = Client::connect(&hasty).unwrap();
-    assert!(matches!(client.command(&cmd("DEBUG").arg("SLEEP").arg("0.4")), Err(Error::Io(_))));
+    assert!(matches!(client.command(&cmd("DEBUG").arg("SLEEP").arg("0.9")), Err(Error::Io(_))));
     assert!(matches!(client.ping(), Err(Error::Closed)));
-    thread::sleep(SECOND / 4);
+    thread::sleep(SECOND / 2);
 }
 
-fn scans(c: &mut Client) {
+fn scans<C: Connection>(c: &mut C) {
     c.flushdb(Flush::Now).unwrap();
     let names: Vec<String> = (0..500).map(|i| format!("scan:{i:03}")).collect();
     let mut all = pipe();
@@ -908,7 +919,7 @@ fn scans(c: &mut Client) {
     assert!(c.sscan_all::<String, _>("sh", ScanOptions::default()).next().unwrap().is_err());
 }
 
-fn locks(c: &mut Client) {
+fn locks<C: Connection>(c: &mut C) {
     let lock = Lock::acquire(c, "lock", SECOND * 10, Duration::ZERO).unwrap().unwrap();
     assert!(Lock::acquire(c, "lock", SECOND, SECOND / 10).unwrap().is_none());
     assert!(lock.extend(c, SECOND * 60).unwrap());
@@ -922,7 +933,7 @@ fn locks(c: &mut Client) {
     assert!(second.release(c).unwrap());
 }
 
-fn monitors(c: &mut Client, options: &Options) {
+fn monitors<C: Connection>(c: &mut C, options: &Options) {
     let mut monitor = Monitor::connect(options).unwrap();
     c.set("seen", &b"a \"\\\n\x00\xff"[..]).unwrap();
     let seen = monitor.next(Some(SECOND)).unwrap().unwrap();
@@ -944,7 +955,7 @@ if a > 5 then redis.breakpoint() end
 redis.sha1hex('')
 return {a, redis.call('get', KEYS[1]), ARGV[1]}";
 
-fn debugs(c: &mut Client, options: &Options) {
+fn debugs<C: Connection>(c: &mut C, options: &Options) {
     let at = |line, reason: &str| DebugState::Stopped { line, reason: reason.to_string() };
     let done = Value::Array(vec![Value::Integer(7), Value::Bytes(b"7".to_vec()), Value::Bytes(b"arg".to_vec())]);
     for mode in [DebugMode::Forked, DebugMode::Synchronous] {
@@ -984,7 +995,8 @@ fn debugs(c: &mut Client, options: &Options) {
         script.set_most_bytes(60).unwrap();
         assert!(script.command(&cmd("ECHO").arg("x".repeat(1024))).unwrap().len() < 100);
         assert_eq!(script.command(&cmd("DEL").args(&vec!["x".repeat(1000); 1020])).unwrap(), "0");
-        for words in [vec!["x".repeat(1025)], vec!["".to_string()], vec!["x".to_string(); 1023], vec!["x".repeat(1024); 1022]] {
+        let (long, empty) = (vec!["x".repeat(1025)], vec!["".to_string()]);
+        for words in [long, empty, vec!["x".to_string(); 1023], vec!["x".repeat(1024); 1022]] {
             assert!(matches!(script.command(&cmd("DEL").args(&words)), Err(Error::Refused(_))));
         }
         assert!(script.command(&cmd("NONE")).is_err());
@@ -1018,7 +1030,7 @@ fn debugs(c: &mut Client, options: &Options) {
     }
 }
 
-fn replicas(c: &mut Client, options: &Options, other: &Options) {
+fn replicas<C: Connection>(c: &mut C, options: &Options, other: &Options) {
     let mut replica = Client::connect(other).unwrap();
     let (host, port) = place(options);
     assert_eq!(code(c.failover(FailoverOptions::default())), "ERR");

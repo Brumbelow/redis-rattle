@@ -1,0 +1,18 @@
+//! Async connections that are used like blocking ones, so that the same checks go through them.
+
+#![dialect(Rust)]
+
+use redis::asynchronous::{self, block_on};
+use redis::{Command, Connection, Result, Value};
+
+pub struct Waited<C>(pub C);
+
+impl<C: asynchronous::Connection> Connection for Waited<C> {
+    fn pipeline(&mut self, commands: &[Command]) -> Result<Vec<Value>> {
+        block_on(self.0.pipeline(commands))
+    }
+
+    fn transaction(&mut self, commands: &[Command]) -> Result<Option<Vec<Value>>> {
+        block_on(self.0.transaction(commands))
+    }
+}

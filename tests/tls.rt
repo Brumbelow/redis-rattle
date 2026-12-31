@@ -4,6 +4,7 @@
 
 #![dialect(Rust)]
 
+use redis::asynchronous::{self, block_on};
 use redis::*;
 use redis_tls::TlsOptions;
 use std::collections::BTreeMap;
@@ -29,6 +30,12 @@ fn main() {
     println!("a server passed");
     shares(&to(&trusting, ports[0]));
     println!("a pool, messages and a cache passed");
+    for protocol in [Protocol::Resp3, Protocol::Resp2] {
+        block_on(works_later(&Options { protocol, ..to(&trusting, ports[0]) }));
+    }
+    let stranger = TlsOptions::default().parse(&format!("rediss://127.0.0.1:{}", ports[0])).unwrap();
+    assert!(matches!(block_on(asynchronous::Client::connect(&stranger)), Err(Error::Tls(_))));
+    println!("async clients passed");
 
     // Whom to trust.
     let refuses = |tls: &TlsOptions, url: &str, why: &str| {
@@ -94,6 +101,8 @@ fn main() {
     let sentinel = Sentinel::new(vec![to(&trusting, ports[4])]);
     let mut master = sentinel.master("main", &to(&trusting, 0)).unwrap();
     master.set("by sentinel", "1").unwrap();
+    let sentinel = asynchronous::Sentinel::new(vec![to(&trusting, ports[4])]);
+    block_on(sentinel.master("main", &to(&trusting, 0))).unwrap();
     println!("a sentinel passed");
     cluster(&to(&trusting, 0), &ports[5..]);
     println!("a cluster passed");
@@ -131,6 +140,53 @@ fn works(options: &Options) {
     c.client_kill(KillOptions { id: Some(id), ..KillOptions::default() }).unwrap();
     assert!(matches!(gone.ping(), Err(Error::Io(_))));
     c.flushall(Flush::Now).unwrap();
+}
+
+async fn works_later(options: &Options) {
+    use redis::asynchronous::{Cached, Client, Pool, Subscriber, join_all, sleep, timeout};
+    let mut c = Client::connect(options).await.unwrap();
+    for size in [0, 1, 16_383, 16_384, 16_385, 100_000, 20_000_000] {
+        let value: Vec<u8> = (0..size).map(|i: usize| (i * 7 + i / 251) as u8).collect();
+        c.set("long", &value).await.unwrap();
+        assert!(c.get::<Vec<u8>, _>("long").await.unwrap() == Some(value), "{size} bytes");
+    }
+    assert!(timeout(SECOND / 20, c.blpop::<String, String, _>(&["none"], 9.0)).await.is_none());
+    assert!(matches!(c.ping().await, Err(Error::Closed)));
+    let long = vec![b'x'; 50_000_000];
+    let mut c = Client::connect(options).await.unwrap();
+    assert!(timeout(Duration::from_millis(1), c.set("half", &long)).await.is_none());
+    assert!(!c.is_open());
+
+    let pool = &Pool::new(options.clone(), 4);
+    let callers = (0..16_u64).map(|i| async move {
+        for round in 0..60_u64 {
+            let word = format!("{i}:{round}");
+            let asks = async {
+                let mut c = pool.get(SECOND * 5).await.unwrap();
+                assert_eq!(c.echo::<String, _>(&word).await.unwrap(), word);
+            };
+            timeout(Duration::from_micros((i * 151 + round * 67) % 9000), asks).await;
+        }
+    });
+    join_all(callers.collect()).await;
+
+    let mut subscriber = Subscriber::connect(options).await.unwrap();
+    subscriber.subscribe(&["news"]).await.unwrap();
+    let mut c = Client::connect(options).await.unwrap();
+    assert_eq!(c.publish("news", vec![b'x'; 50_000]).await.unwrap(), 1);
+    assert_eq!(subscriber.next().await.unwrap().payload.len(), 50_000);
+    if options.protocol == Protocol::Resp3 {
+        let mut cached = Cached::connect(options, 10).await.unwrap();
+        c.set("seen", 1).await.unwrap();
+        assert_eq!(cached.get("seen").await.unwrap(), Some(1));
+        c.set("seen", 2).await.unwrap();
+        let start = Instant::now();
+        while cached.get("seen").await.unwrap() != Some(2) {
+            assert!(start.elapsed() < SECOND * 5);
+            sleep(SECOND / 50).await;
+        }
+    }
+    c.flushall(Flush::Now).await.unwrap();
 }
 
 fn shares(options: &Options) {
@@ -199,5 +255,10 @@ fn cluster(options: &Options, ports: &[u16]) {
     let keys: Vec<&String> = values.keys().collect();
     let found: Vec<Option<i64>> = cluster.mget(&keys).unwrap();
     assert_eq!(found, values.values().map(|value| Some(*value)).collect::<Vec<_>>());
+    block_on(async {
+        let seeds = vec![format!("127.0.0.1:{}", ports[0])];
+        let mut later = asynchronous::Cluster::connect(options, seeds).await.unwrap();
+        assert_eq!(later.mget::<i64, _>(&keys).await.unwrap(), found);
+    });
     assert!(nodes.iter_mut().all(|node| node.dbsize().unwrap() > 0));
 }
