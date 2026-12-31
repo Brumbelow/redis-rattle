@@ -98,8 +98,11 @@ def run(name, args):
         if args[0] in keys:
             expiring[args[0]] = number(args[1])
         return int(args[0] in keys)
-    if name == "PTTL":
-        return -2 if args[0] not in keys else expiring.get(args[0], -1)
+    if name in ("PTTL", "TTL"):
+        left = -2 if args[0] not in keys else expiring.get(args[0], -1)
+        return left // 1000 if name == "TTL" and left > 0 else left
+    if name == "KEYS":
+        return [k for k in keys if fnmatch.fnmatchcase(k.decode("latin-1"), args[0].decode())]
     if name == "INCR":
         return run("INCRBY", [args[0], b"1"])
     if name == "INCRBY":
@@ -150,10 +153,10 @@ def run(name, args):
         return int(args[1] in (get(args[0], set) or ()))
     if name == "ZADD":
         table = dict(get(args[0], dict) or {})
-        is_new = args[2] not in table
-        table[args[2]] = float(args[1])
+        before = len(table)
+        table.update((member, float(score)) for score, member in zip(args[1::2], args[2::2]))
         put(args[0], table)
-        return int(is_new)
+        return len(table) - before
     if name == "ZSCORE":
         return (get(args[0], dict) or {}).get(args[1])
     if name == "ZRANGE":
