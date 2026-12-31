@@ -3,7 +3,7 @@
 #![dialect(Rust)]
 
 use redis::Options;
-use redis::asynchronous::{Client, Pool, Subscriber, block_on, join_all, timeout};
+use redis::asynchronous::{Client, Pool, Shared, Subscriber, block_on, join_all, timeout};
 use std::time::Duration;
 
 const SECOND: Duration = Duration::from_secs(1);
@@ -26,6 +26,11 @@ async fn together(url: &str) -> redis::Result<()> {
     let counts = join_all((0..20).map(|_| count(&pool)).collect()).await;
     let highest = counts.into_iter().collect::<redis::Result<Vec<i64>>>()?.into_iter().max();
     println!("counted to {highest:?}");
+
+    // Or they all use one at once.
+    let shared = Shared::connect(&options).await?;
+    let counts = join_all((0..20).map(|_| shared.incr("together:count")).collect()).await;
+    println!("and then to {:?}", counts.into_iter().collect::<redis::Result<Vec<i64>>>()?.into_iter().max());
 
     // Nothing comes, so this gives up. Its connection is closed then, and the others go on.
     let mut waiting = Client::connect(&options).await?;
