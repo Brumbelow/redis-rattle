@@ -349,10 +349,13 @@ fn moves(nodes: &mut [Node], cluster: &mut Cluster) {
 
 fn failovers(nodes: &mut [Node], cluster: &mut Cluster) {
     let is_master = |client: &mut Client| client.role().unwrap()[0] == Value::Bytes(b"master".to_vec());
-    let write = |cluster: &mut Cluster, round: i64| {
+    let set = |cluster: &mut Cluster, round: i64| {
         for i in 0..100 {
             cluster.set(format!("w{i}"), round * 1000 + i).unwrap();
         }
+    };
+    let write = |cluster: &mut Cluster, round: i64| {
+        set(cluster, round);
         for i in 0..100 {
             assert_eq!(cluster.get(format!("w{i}")).unwrap(), Some(round * 1000 + i));
         }
@@ -360,9 +363,11 @@ fn failovers(nodes: &mut [Node], cluster: &mut Cluster) {
     write(cluster, 1);
     for (i, way) in [ClusterFailover::Default, ClusterFailover::Force].into_iter().enumerate() {
         nodes[i + 3].client.cluster_failover(way).unwrap();
-        // It goes on meanwhile.
-        write(cluster, i as i64 + 2);
+        // It goes on meanwhile. A forced failover doesn't tell the old master, which goes on to take writes for a moment
+        // and then loses them.
+        if way == ClusterFailover::Force { set(cluster, 3) } else { write(cluster, 2) }
         until("the replica takes over", || is_master(&mut nodes[i + 3].client));
+        until("the old master steps down", || !is_master(&mut nodes[i].client));
         write(cluster, i as i64 + 4);
     }
 
