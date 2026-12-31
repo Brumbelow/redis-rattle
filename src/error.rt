@@ -1,0 +1,59 @@
+#![dialect(Rust)]
+
+use std::fmt;
+use std::io;
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+#[derive(Debug)]
+pub enum Error {
+    /// Redis refused the command. The connection is still good.
+    Redis(String),
+    /// The connection failed. A command that was under way may or may not have run.
+    Io(io::Error),
+    /// The server sent something that isn't RESP3, or more than `Options::most_bytes`. The connection is closed.
+    Protocol(&'static str),
+    /// An earlier failure closed this connection, and the command wasn't sent.
+    Closed,
+    /// The reply is of another type than the caller asked for.
+    Type(&'static str),
+    /// The command would change how the connection answers, so it wasn't sent.
+    Refused(&'static str),
+    /// The address isn't one that `Options::parse` can read.
+    Address(&'static str),
+    /// Every connection of the pool was in use for as long as the caller would wait.
+    Busy,
+}
+
+impl Error {
+    /// The first word of Redis's message, such as `WRONGTYPE`.
+    pub fn code(&self) -> Option<&str> {
+        match self {
+            Error::Redis(message) => message.split(' ').next(),
+            _ => None,
+        }
+    }
+}
+
+impl From<io::Error> for Error {
+    fn from(error: io::Error) -> Error {
+        Error::Io(error)
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::Redis(message) => write!(f, "{message}"),
+            Error::Io(error) => write!(f, "connection failed: {error}"),
+            Error::Protocol(what) => write!(f, "bad reply: {what}"),
+            Error::Closed => write!(f, "the connection is closed"),
+            Error::Type(wanted) => write!(f, "the reply isn't {wanted}"),
+            Error::Refused(why) => write!(f, "not sent: {why}"),
+            Error::Address(what) => write!(f, "bad address: {what}"),
+            Error::Busy => write!(f, "every connection is in use"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}

@@ -1,0 +1,145 @@
+//! Finds where a reply ends, however its bytes are split between reads.
+
+#![dialect(Rust)]
+
+pub enum Scan {
+    /// The reply takes this many bytes.
+    Whole(usize),
+    More,
+    Invalid,
+}
+
+/// It keeps its place, so a long reply is looked at once.
+pub struct Scanner {
+    /// Where the next value's line starts.
+    start: usize,
+    /// How far that line has been searched for its end.
+    searched: usize,
+    /// How many values are still to come.
+    pending: u64,
+}
+
+impl Scanner {
+    pub fn new() -> Scanner {
+        Scanner { start: 0, searched: 0, pending: 1 }
+    }
+
+    /// Goes on through `input`, which starts with what earlier calls saw.
+    pub fn scan(&mut self, input: &[u8]) -> Scan {
+        while self.pending > 0 {
+            if self.start >= input.len() {
+                return Scan::More;
+            }
+            let end = match self.line_end(input) {
+                Some(end) => end,
+                None => return Scan::More,
+            };
+            if end == self.start || input[end - 1] != b'\r' {
+                return Scan::Invalid;
+            }
+            let kind = input[self.start];
+            let next = end + 1;
+            let mut after = next;
+            match shape(kind) {
+                Shape::Line => self.pending -= 1,
+                Shape::Bytes | Shape::Values(_) => {
+                    let count = match length(&input[self.start + 1..end - 1]) {
+                        Some(Length::Null) if is_nullable(kind) => {
+                            self.pending -= 1;
+                            self.start = next;
+                            self.searched = next;
+                            continue;
+                        }
+                        Some(Length::Count(count)) => count,
+                        _ => return Scan::Invalid,
+                    };
+                    if let Shape::Values(each) = shape(kind) {
+                        // An attribute comes before the value that it describes.
+                        let own = if kind == b'|' { 0 } else { 1 };
+                        self.pending = self.pending - own + count * each;
+                    } else {
+                        after = next + count as usize + 2;
+                        if after > input.len() {
+                            return Scan::More;
+                        }
+                        if input[after - 2] != b'\r' || input[after - 1] != b'\n' {
+                            return Scan::Invalid;
+                        }
+                        self.pending -= 1;
+                    }
+                }
+                Shape::Unknown => return Scan::Invalid,
+            }
+            if self.pending > MOST_VALUES {
+                return Scan::Invalid;
+            }
+            self.start = after;
+            self.searched = after;
+        }
+        Scan::Whole(self.start)
+    }
+
+    fn line_end(&mut self, input: &[u8]) -> Option<usize> {
+        let mut i = self.searched.max(self.start);
+        while i < input.len() {
+            if input[i] == b'\n' {
+                self.searched = i;
+                return Some(i);
+            }
+            i += 1;
+        }
+        self.searched = i;
+        None
+    }
+}
+
+/// More values or bytes than any reply has. It keeps the sums above far from overflow.
+const MOST_VALUES: u64 = 1 << 40;
+
+pub(crate) enum Shape {
+    Line,
+    Bytes,
+    /// Each counted item is this many values.
+    Values(u64),
+    Unknown,
+}
+
+pub(crate) fn shape(kind: u8) -> Shape {
+    match kind {
+        b'+' | b'-' | b':' | b'_' | b'#' | b',' | b'(' => Shape::Line,
+        b'$' | b'!' | b'=' => Shape::Bytes,
+        b'*' | b'~' | b'>' => Shape::Values(1),
+        b'%' | b'|' => Shape::Values(2),
+        _ => Shape::Unknown,
+    }
+}
+
+/// RESP2's nulls. Redis still sends them from scripts and to old clients.
+pub(crate) fn is_nullable(kind: u8) -> bool {
+    kind == b'$' || kind == b'*'
+}
+
+pub(crate) enum Length {
+    Null,
+    Count(u64),
+}
+
+pub(crate) fn length(text: &[u8]) -> Option<Length> {
+    if text == b"-1" {
+        return Some(Length::Null);
+    }
+    if text.is_empty() || text.len() > 13 {
+        return None;
+    }
+    let mut count = 0;
+    for &byte in text {
+        if !(b'0'..=b'9').contains(&byte) {
+            return None;
+        }
+        count = count * 10 + (byte - b'0') as u64;
+    }
+    if count > MOST_VALUES {
+        return None;
+    }
+    Some(Length::Count(count))
+}

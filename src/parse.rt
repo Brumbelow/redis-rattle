@@ -1,0 +1,165 @@
+//! Reads one whole reply.
+
+#![dialect(Rust)]
+
+use crate::error::{Error, Result};
+use crate::scan::{Length, Shape, length, shape};
+use crate::value::Value;
+
+/// How deep values may nest. Each level takes some of the stack.
+const MOST_NESTED: usize = 128;
+
+/// Reads `frame`, which has to be one value and nothing more.
+pub fn parse(frame: &[u8]) -> Result<Value> {
+    let mut reader = Reader { frame, at: 0 };
+    let value = reader.value(0)?;
+    if reader.at != frame.len() {
+        return Err(Error::Protocol("bytes after the reply"));
+    }
+    Ok(value)
+}
+
+struct Reader<'a> {
+    frame: &'a [u8],
+    at: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn value(&mut self, depth: usize) -> Result<Value> {
+        if depth > MOST_NESTED {
+            return Err(Error::Protocol("values nest too deep"));
+        }
+        let line = self.line()?;
+        if line.is_empty() {
+            return Err(Error::Protocol("an empty line"));
+        }
+        let kind = line[0];
+        let rest = &line[1..];
+        match shape(kind) {
+            Shape::Line => single(kind, rest),
+            Shape::Unknown => Err(Error::Protocol("an unknown type")),
+            Shape::Bytes => match length(rest) {
+                Some(Length::Null) if kind == b'$' => Ok(Value::Null),
+                Some(Length::Count(count)) => {
+                    let bytes = self.bytes(count as usize)?;
+                    counted(kind, bytes)
+                }
+                _ => Err(Error::Protocol("a bad length")),
+            },
+            Shape::Values(_) => match length(rest) {
+                Some(Length::Null) if kind == b'*' => Ok(Value::Null),
+                Some(Length::Count(count)) => self.values(kind, count, depth + 1),
+                _ => Err(Error::Protocol("a bad length")),
+            },
+        }
+    }
+
+    fn values(&mut self, kind: u8, count: u64, depth: usize) -> Result<Value> {
+        match kind {
+            b'%' => Ok(Value::Map(self.pairs(count, depth)?)),
+            b'|' => {
+                let facts = self.pairs(count, depth)?;
+                Ok(Value::Attributed(facts, Box::new(self.value(depth)?)))
+            }
+            b'~' => Ok(Value::Set(self.items(count, depth)?)),
+            b'>' => Ok(Value::Push(self.items(count, depth)?)),
+            _ => Ok(Value::Array(self.items(count, depth)?)),
+        }
+    }
+
+    // The count is the server's word, so space is made only as values arrive.
+    fn items(&mut self, count: u64, depth: usize) -> Result<Vec<Value>> {
+        let mut items = Vec::new();
+        for _ in 0..count {
+            items.push(self.value(depth)?);
+        }
+        Ok(items)
+    }
+
+    fn pairs(&mut self, count: u64, depth: usize) -> Result<Vec<(Value, Value)>> {
+        let mut pairs = Vec::new();
+        for _ in 0..count {
+            let key = self.value(depth)?;
+            pairs.push((key, self.value(depth)?));
+        }
+        Ok(pairs)
+    }
+
+    fn line(&mut self) -> Result<&'a [u8]> {
+        let start = self.at;
+        let mut i = start;
+        while i < self.frame.len() {
+            if self.frame[i] == b'\n' {
+                if i == start || self.frame[i - 1] != b'\r' {
+                    return Err(Error::Protocol("a line that doesn't end in CR LF"));
+                }
+                self.at = i + 1;
+                return Ok(&self.frame[start..i - 1]);
+            }
+            i += 1;
+        }
+        Err(Error::Protocol("an unfinished reply"))
+    }
+
+    fn bytes(&mut self, count: usize) -> Result<&'a [u8]> {
+        let start = self.at;
+        let left = self.frame.len() - start;
+        if left < 2 || count > left - 2 {
+            return Err(Error::Protocol("an unfinished reply"));
+        }
+        let end = start + count;
+        if self.frame[end] != b'\r' || self.frame[end + 1] != b'\n' {
+            return Err(Error::Protocol("bytes that don't end in CR LF"));
+        }
+        self.at = end + 2;
+        Ok(&self.frame[start..end])
+    }
+}
+
+fn single(kind: u8, rest: &[u8]) -> Result<Value> {
+    if kind == b'-' {
+        return Ok(Value::Error(String::from_utf8_lossy(rest).into_owned()));
+    }
+    let text = match std::str::from_utf8(rest) {
+        Ok(text) => text,
+        Err(_) => return Err(Error::Protocol("a line that isn't UTF-8")),
+    };
+    match kind {
+        b'+' => Ok(Value::Status(text.to_string())),
+        b':' => match text.parse::<i64>() {
+            Ok(number) => Ok(Value::Integer(number)),
+            Err(_) => Err(Error::Protocol("a bad integer")),
+        },
+        b',' => match text.parse::<f64>() {
+            Ok(number) => Ok(Value::Double(number)),
+            Err(_) => Err(Error::Protocol("a bad double")),
+        },
+        b'#' if text == "t" => Ok(Value::Boolean(true)),
+        b'#' if text == "f" => Ok(Value::Boolean(false)),
+        b'_' if text.is_empty() => Ok(Value::Null),
+        b'(' if is_whole_number(rest) => Ok(Value::BigNumber(text.to_string())),
+        _ => Err(Error::Protocol("a bad value")),
+    }
+}
+
+fn is_whole_number(text: &[u8]) -> bool {
+    let digits = match text {
+        [b'+' | b'-', digits @ ..] => digits,
+        _ => text,
+    };
+    !digits.is_empty() && digits.iter().all(|byte| byte.is_ascii_digit())
+}
+
+fn counted(kind: u8, bytes: &[u8]) -> Result<Value> {
+    match kind {
+        b'!' => Ok(Value::Error(String::from_utf8_lossy(bytes).into_owned())),
+        b'=' => {
+            if bytes.len() < 4 || bytes[3] != b':' {
+                return Err(Error::Protocol("a bad verbatim string"));
+            }
+            let format = String::from_utf8_lossy(&bytes[..3]).into_owned();
+            Ok(Value::Verbatim(format, bytes[4..].to_vec()))
+        }
+        _ => Ok(Value::Bytes(bytes.to_vec())),
+    }
+}

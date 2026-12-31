@@ -1,0 +1,26 @@
+//! What Redis answers.
+
+#![dialect(Rust)]
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Value {
+    Null,
+    /// A short status such as `OK`.
+    Status(String),
+    Integer(i64),
+    Bytes(Vec<u8>),
+    Array(Vec<Value>),
+    Boolean(bool),
+    Double(f64),
+    /// Decimal digits, perhaps with a sign.
+    BigNumber(String),
+    /// Text with its format, such as `txt` or `mkd`.
+    Verbatim(String, Vec<u8>),
+    Map(Vec<(Value, Value)>),
+    Set(Vec<Value>),
+    /// Something that the server sent on its own account.
+    Push(Vec<Value>),
+    /// Extra facts about the value behind them.
+    Attributed(Vec<(Value, Value)>, Box<Value>),
+    Error(String),
+}
