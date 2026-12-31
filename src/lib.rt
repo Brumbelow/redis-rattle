@@ -34,6 +34,7 @@ mod slot;
 mod stream;
 mod subscriber;
 mod table;
+mod tls;
 mod value;
 
 pub use cache::Cached;
@@ -66,4 +67,5 @@ pub use script::{Lock, Script};
 pub use sentinel::Sentinel;
 pub use slot::slot;
 pub use subscriber::{Message, Subscriber};
+pub use tls::{Session, Tls};
 pub use value::Value;

@@ -1,0 +1,131 @@
+//! What a connection needs of TLS. The `redis_tls` crate has it from OpenSSL, so that this one stays without C.
+
+#![dialect(Rust)]
+
+use crate::error::{Error, Result};
+use std::fmt;
+use std::io::{self, ErrorKind, Read, Write};
+use std::net::{Shutdown, TcpStream};
+
+/// Whom to trust and who to be.
+pub trait Tls: fmt::Debug + Send + Sync {
+    /// Starts to connect to a host, which has to prove that it has this name or address.
+    fn start(&self, host: &str) -> Result<Box<dyn Session>>;
+}
+
+/// The client's side of a connection. It touches no socket: its owner carries the bytes to and from the server.
+pub trait Session: Send {
+    /// Goes on with the handshake, and says whether it is done. If it isn't, the server has to say something first.
+    fn shake(&mut self) -> Result<bool>;
+    /// Takes what came from the server.
+    fn feed(&mut self, bytes: &[u8]) -> io::Result<()>;
+    /// Fills the buffer with what has to go to the server, and says how much that was.
+    fn drain(&mut self, buffer: &mut [u8]) -> usize;
+    /// Decrypts what was fed, and says how much that was: 0 if the server has ended the session, and None if there
+    /// has to come more first.
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<Option<usize>>;
+    /// Encrypts all of the bytes.
+    fn write(&mut self, bytes: &[u8]) -> io::Result<()>;
+    /// Ends the session, which gives a last thing to drain.
+    fn end(&mut self);
+}
+
+/// About as much as TLS puts into one record.
+const SIZE: usize = 16 * 1024;
+
+/// A socket whose bytes are encrypted.
+pub(crate) struct Secret {
+    pub(crate) socket: TcpStream,
+    session: Box<dyn Session>,
+}
+
+impl Secret {
+    /// Shakes hands. Each wait for the server takes as long as the socket's timeout at most.
+    pub(crate) fn connect(socket: TcpStream, tls: &dyn Tls, address: &str) -> Result<Secret> {
+        let mut secret = Secret { socket, session: tls.start(host_of(address))? };
+        loop {
+            let outcome = secret.session.shake();
+            // If it failed, this tells the server why.
+            let sent = secret.flush();
+            if outcome? {
+                sent?;
+                return Ok(secret);
+            }
+            sent?;
+            if !secret.receive()? {
+                return Err(Error::Tls("the server closed the connection during the handshake".to_string()));
+            }
+        }
+    }
+
+    /// Feeds the session, or says that nothing more will come.
+    fn receive(&mut self) -> io::Result<bool> {
+        let mut buffer = [0; SIZE];
+        loop {
+            match self.socket.read(&mut buffer) {
+                Ok(0) => return Ok(false),
+                Ok(count) => {
+                    self.session.feed(&buffer[..count])?;
+                    return Ok(true);
+                }
+                Err(error) if error.kind() == ErrorKind::Interrupted => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        let mut buffer = [0; SIZE];
+        loop {
+            let count = self.session.drain(&mut buffer);
+            if count == 0 {
+                return Ok(());
+            }
+            self.socket.write_all(&buffer[..count])?;
+        }
+    }
+
+    pub(crate) fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        loop {
+            if let Some(count) = self.session.read(buffer)? {
+                return Ok(count);
+            }
+            if !self.receive()? {
+                // Without the session's own end, somebody else may have cut it off.
+                return Err(ErrorKind::UnexpectedEof.into());
+            }
+        }
+    }
+
+    pub(crate) fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
+        for part in bytes.chunks(SIZE) {
+            self.session.write(part)?;
+            self.flush()?;
+        }
+        Ok(())
+    }
+
+    /// Says goodbye if that is possible at once.
+    pub(crate) fn shut_down(&mut self) {
+        self.session.end();
+        if self.socket.set_nonblocking(true).is_ok() {
+            let _ = self.flush();
+        }
+        let _ = self.socket.shutdown(Shutdown::Both);
+    }
+}
+
+impl Drop for Secret {
+    fn drop(&mut self) {
+        self.shut_down();
+    }
+}
+
+/// The host of `host:port`, without an IPv6 address's brackets.
+fn host_of(address: &str) -> &str {
+    let host = match address.rsplit_once(':') {
+        Some((host, _)) => host,
+        None => address,
+    };
+    host.trim_start_matches('[').trim_end_matches(']')
+}

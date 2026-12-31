@@ -11,6 +11,8 @@ pub enum Error {
     Redis(String),
     /// The connection failed. A command that was under way may or may not have run.
     Io(io::Error),
+    /// The server didn't prove who it is, or there is no way to speak TLS with it. Nothing was sent to it.
+    Tls(String),
     /// The server sent something that isn't a reply, or more than `Options::most_bytes`. The connection is closed.
     Protocol(&'static str),
     /// An earlier failure closed this connection, and the command wasn't sent.
@@ -50,6 +52,7 @@ impl fmt::Display for Error {
         match self {
             Error::Redis(message) => write!(f, "{message}"),
             Error::Io(error) => write!(f, "connection failed: {error}"),
+            Error::Tls(why) => write!(f, "TLS failed: {why}"),
             Error::Protocol(what) => write!(f, "bad reply: {what}"),
             Error::Closed => write!(f, "the connection is closed"),
             Error::Type(wanted) => write!(f, "the reply isn't {wanted}"),

@@ -3,6 +3,8 @@
 #![dialect(Rust)]
 
 use crate::error::{Error, Result};
+use crate::tls::Tls;
+use std::sync::Arc;
 use std::time::Duration;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -24,6 +26,8 @@ pub enum Protocol {
 #[derive(Clone, Debug)]
 pub struct Options {
     pub address: Address,
+    /// Encrypts the connection. The `redis_tls` crate makes one.
+    pub tls: Option<Arc<dyn Tls>>,
     pub user: Option<String>,
     pub password: Option<String>,
     pub database: u32,
@@ -54,6 +58,7 @@ impl Options {
     fn at(address: Address) -> Options {
         Options {
             address,
+            tls: None,
             user: None,
             password: None,
             database: 0,
@@ -78,7 +83,9 @@ impl Options {
             (_, Some(rest)) => (rest, true),
             _ => match rest.strip_prefix("unix://") {
                 Some(rest) => (rest, true),
-                None if rest.starts_with("rediss://") => return Err(Error::Address("TLS isn't supported")),
+                None if rest.starts_with("rediss://") => {
+                    return Err(Error::Address("rediss:// needs the redis_tls crate, which can read it"));
+                },
                 None => return Err(Error::Address("it has to start with redis:// or unix://")),
             },
         };

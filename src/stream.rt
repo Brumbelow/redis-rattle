@@ -4,6 +4,7 @@
 
 use crate::error::{Error, Result};
 use crate::options::{Address, Options};
+use crate::tls::Secret;
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpStream, ToSocketAddrs};
 use std::os::unix::net::UnixStream;
@@ -12,13 +13,16 @@ use std::time::Duration;
 pub(crate) enum Stream {
     Tcp(TcpStream),
     Unix(UnixStream),
+    Secret(Secret),
 }
 
+/// For what is the same for each kind of socket.
 macro_rules! either {
     ($stream:expr, $inner:ident => $does:expr) => {
         match $stream {
             Stream::Tcp($inner) => $does,
             Stream::Unix($inner) => $does,
+            Stream::Secret(Secret { socket: $inner, .. }) => $does,
         }
     };
 }
@@ -29,8 +33,16 @@ impl Stream {
             Address::Tcp(address) => {
                 let stream = reach(address, options.timeout)?;
                 stream.set_nodelay(true)?;
-                Stream::Tcp(stream)
+                match &options.tls {
+                    Some(tls) => {
+                        stream.set_read_timeout(options.timeout)?;
+                        stream.set_write_timeout(options.timeout)?;
+                        Stream::Secret(Secret::connect(stream, &**tls, address)?)
+                    }
+                    None => Stream::Tcp(stream),
+                }
             }
+            Address::Unix(_) if options.tls.is_some() => return Err(Error::Address("TLS needs a host and port")),
             Address::Unix(path) => Stream::Unix(UnixStream::connect(path.as_str())?),
         };
         stream.set_read_timeout(options.timeout)?;
@@ -43,11 +55,19 @@ impl Stream {
     }
 
     pub(crate) fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        either!(self, inner => inner.read(buffer))
+        match self {
+            Stream::Tcp(inner) => inner.read(buffer),
+            Stream::Unix(inner) => inner.read(buffer),
+            Stream::Secret(inner) => inner.read(buffer),
+        }
     }
 
     pub(crate) fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
-        either!(self, inner => inner.write_all(bytes))
+        match self {
+            Stream::Tcp(inner) => inner.write_all(bytes),
+            Stream::Unix(inner) => inner.write_all(bytes),
+            Stream::Secret(inner) => inner.write_all(bytes),
+        }
     }
 
     /// Reads what is there already, or None if there is nothing yet.
@@ -62,8 +82,13 @@ impl Stream {
         }
     }
 
-    pub(crate) fn shut_down(&self) {
-        let _ = either!(self, inner => inner.shutdown(Shutdown::Both));
+    pub(crate) fn shut_down(&mut self) {
+        match self {
+            Stream::Secret(inner) => inner.shut_down(),
+            plain => {
+                let _ = either!(plain, inner => inner.shutdown(Shutdown::Both));
+            }
+        }
     }
 }
 
