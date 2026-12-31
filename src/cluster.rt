@@ -1,0 +1,737 @@
+//! A client for a whole cluster.
+
+#![dialect(Rust)]
+
+use crate::client::Client;
+use crate::command::{Argument, Command, Effect, cmd};
+use crate::connection::Connection;
+use crate::error::{Error, Result};
+use crate::from_value::FromValue;
+use crate::options::{Address, Options};
+use crate::slot::{SLOTS, slot};
+use crate::subscriber::Subscriber;
+use crate::table::Table;
+use crate::value::Value;
+use std::collections::{BTreeMap, BTreeSet};
+use std::thread;
+use std::time::Duration;
+
+/// How often a command follows the cluster to another node or waits for it.
+const MOST_TRIES: usize = 16;
+/// The first wait. Each one after it is longer by as much.
+const PAUSE: Duration = Duration::from_millis(20);
+
+/// A client for Redis 7 and later. It sends each command to the node that has its key, and follows keys that move. A
+/// command for the whole cluster, such as `dbsize`, runs on every node that it has to, and the replies become one, as
+/// the server's own table says.
+pub struct Cluster {
+    /// How to reach a node, but for its address.
+    options: Options,
+    /// Where to ask for the cluster's shape if no known node answers.
+    seeds: Vec<String>,
+    table: Table,
+    shards: Vec<Shard>,
+    /// Each slot's place in `shards`.
+    slots: Vec<Option<usize>>,
+    reads_replicas: bool,
+    clients: BTreeMap<String, Client>,
+    /// The slots that WATCH was used on since the last transaction, and the addresses of their nodes.
+    watched: BTreeMap<u16, String>,
+    /// Counts up, so that nodes take turns where any would do.
+    turn: usize,
+}
+
+/// The addresses of nodes that have the same slots.
+struct Shard {
+    master: String,
+    replicas: Vec<String>,
+}
+
+/// What a node's error asks for.
+enum Redirect {
+    Moved(u16, String),
+    Ask(String),
+    Wait,
+    /// The node doesn't serve the slot, and the cluster's shape may be out of date.
+    Down,
+}
+
+impl Cluster {
+    /// Connects by any of the nodes. Each URL can be that of one node, and the first one's settings are for all.
+    pub fn open(urls: &[&str]) -> Result<Cluster> {
+        let mut options = None;
+        let mut seeds = Vec::new();
+        for url in urls {
+            let parsed = Options::parse(url)?;
+            match &parsed.address {
+                Address::Tcp(address) => seeds.push(address.clone()),
+                Address::Unix(_) => return Err(Error::Address("a cluster's nodes need a host and port")),
+            }
+            options.get_or_insert(parsed);
+        }
+        match options {
+            Some(options) => Cluster::connect(&options, seeds),
+            None => Err(Error::Address("a cluster needs the address of a node")),
+        }
+    }
+
+    /// Connects by any of the nodes at `seeds`, which are hosts and ports. The options' own address isn't used.
+    pub fn connect(options: &Options, seeds: Vec<String>) -> Result<Cluster> {
+        if options.database != 0 {
+            return Err(Error::Address("a cluster has only database 0"));
+        }
+        let mut last = Error::Address("a cluster needs the address of a node");
+        for seed in &seeds {
+            let outcome = connect(options, seed).and_then(|mut client| Table::read(&mut client));
+            match outcome {
+                Ok(table) if !table.has_tips() => {
+                    return Err(Error::Cluster("it needs Redis 7, which says how to run each command in a cluster"));
+                }
+                Ok(table) => {
+                    let mut cluster = Cluster {
+                        options: options.clone(),
+                        seeds,
+                        table,
+                        shards: Vec::new(),
+                        slots: Vec::new(),
+                        reads_replicas: false,
+                        clients: BTreeMap::new(),
+                        watched: BTreeMap::new(),
+                        turn: 0,
+                    };
+                    cluster.refresh()?;
+                    return Ok(cluster);
+                }
+                Err(error) => last = error,
+            }
+        }
+        Err(last)
+    }
+
+    /// Asks the cluster again which node has which slots.
+    pub fn refresh(&mut self) -> Result<()> {
+        let mut last = Error::Address("a cluster needs the address of a node");
+        let mut addresses = self.masters();
+        addresses.extend(self.replicas());
+        addresses.extend(self.seeds.iter().cloned());
+        for address in addresses {
+            let outcome = self.node(&address).and_then(|node| node.query(&cmd("CLUSTER").arg("SLOTS")));
+            match outcome {
+                Ok(ranges) => return self.learn(&address, ranges),
+                Err(error) => last = error,
+            }
+        }
+        Err(last)
+    }
+
+    /// Reads CLUSTER SLOTS: the first slot, the last one, the master and then the replicas.
+    fn learn(&mut self, asked: &str, ranges: Vec<Vec<Value>>) -> Result<()> {
+        let mut shards: Vec<Shard> = Vec::new();
+        let mut slots = vec![None; SLOTS as usize];
+        for range in ranges {
+            let mut fields = range.into_iter();
+            let (first, last, master) = match (fields.next(), fields.next(), fields.next()) {
+                (Some(first), Some(last), Some(master)) => {
+                    (u16::from_value(first)?, u16::from_value(last)?, node_address(asked, master)?)
+                }
+                _ => return Err(Error::Type("a range of slots")),
+            };
+            let place = match shards.iter().position(|shard| shard.master == master) {
+                Some(place) => place,
+                None => {
+                    let mut replicas = Vec::new();
+                    for replica in fields {
+                        replicas.push(node_address(asked, replica)?);
+                    }
+                    shards.push(Shard { master, replicas });
+                    shards.len() - 1
+                }
+            };
+            for slot in first..=last {
+                match slots.get_mut(slot as usize) {
+                    Some(slot) => *slot = Some(place),
+                    None => return Err(Error::Type("a slot")),
+                }
+            }
+        }
+        self.shards = shards;
+        self.slots = slots;
+        // Nodes that left the cluster need no connection.
+        let mut known: BTreeSet<String> = self.masters().into_iter().collect();
+        known.extend(self.replicas());
+        self.clients.retain(|address, _| known.contains(address));
+        Ok(())
+    }
+
+    /// Lets replicas answer the commands that only read. They can be a little behind their master.
+    pub fn read_from_replicas(&mut self, is_on: bool) {
+        self.reads_replicas = is_on;
+        // READONLY is sent as a connection is made.
+        self.clients.clear();
+    }
+
+    /// The addresses of the masters that have slots.
+    pub fn masters(&self) -> Vec<String> {
+        self.shards.iter().map(|shard| shard.master.clone()).collect()
+    }
+
+    pub fn replicas(&self) -> Vec<String> {
+        self.shards.iter().flat_map(|shard| shard.replicas.iter().cloned()).collect()
+    }
+
+    /// The connection to one node, for commands that are about the node itself. If something is changed on it, such as
+    /// its name, the next use gets a new connection.
+    pub fn node(&mut self, address: &str) -> Result<&mut Client> {
+        let is_good = match self.clients.get_mut(address) {
+            Some(client) => client.is_ready(),
+            None => false,
+        };
+        if !is_good {
+            let mut client = connect(&self.options, address)?;
+            if self.reads_replicas && self.shards.iter().any(|shard| shard.replicas.iter().any(|it| it == address)) {
+                client.let_read()?;
+            }
+            self.clients.insert(address.to_string(), client);
+        }
+        match self.clients.get_mut(address) {
+            Some(client) => Ok(client),
+            None => Err(Error::Closed),
+        }
+    }
+
+    /// The address of the master that has a key.
+    pub fn master_of<K: Argument>(&self, key: K) -> Option<String> {
+        self.shard_of(slot(&key.to_argument())).map(|shard| shard.master.clone())
+    }
+
+    fn shard_of(&self, slot: u16) -> Option<&Shard> {
+        self.shards.get((*self.slots.get(slot as usize)?)?)
+    }
+
+    /// A subscriber on the node that has the channel, so that it can `ssubscribe` to it. Other channels work on any.
+    pub fn subscriber<K: Argument>(&self, channel: K) -> Result<Subscriber> {
+        match self.master_of(channel) {
+            Some(address) => Subscriber::connect(&at(&self.options, &address)),
+            None => Err(Error::Cluster("no node has the channel's slot")),
+        }
+    }
+
+    /// Every key of the cluster that matches, as `scan` finds them on each master.
+    pub fn scan_all<T: FromValue>(&mut self, options: crate::choices::ScanOptions) -> Result<Vec<T>> {
+        let mut all = Vec::new();
+        for master in self.masters() {
+            let mut cursor: u64 = 0;
+            loop {
+                let command = cmd("SCAN").arg(cursor).with(options.clone());
+                let (next, keys): (u64, Vec<T>) = self.node(&master)?.query(&command)?;
+                all.extend(keys);
+                if next == 0 {
+                    break;
+                }
+                cursor = next;
+            }
+        }
+        Ok(all)
+    }
+
+    /// The slot that a command goes to, or None if it has no key.
+    fn slot_of(&mut self, command: &Command) -> Result<Option<u16>> {
+        let hides_keys = match self.table.find(command) {
+            Some(traits) => match traits.first_key(command) {
+                Some(key) => return Ok(Some(slot(key))),
+                None => traits.hides_keys(),
+            },
+            None => false,
+        };
+        if !hides_keys {
+            return Ok(None);
+        }
+        let ask = cmd("COMMAND").arg("GETKEYS").args(command.words());
+        let master = self.any_master()?;
+        let keys: Vec<Vec<u8>> = self.node(&master)?.query(&ask)?;
+        Ok(keys.first().map(|key| slot(key)))
+    }
+
+    fn any_master(&mut self) -> Result<String> {
+        if self.shards.is_empty() {
+            return Err(Error::Cluster("no node has any slots"));
+        }
+        self.turn = self.turn.wrapping_add(1);
+        Ok(self.shards[self.turn % self.shards.len()].master.clone())
+    }
+
+    fn master_or_any(&mut self, slot: Option<u16>) -> Result<String> {
+        match slot {
+            Some(slot) => match self.shard_of(slot) {
+                Some(shard) => Ok(shard.master.clone()),
+                None => Err(Error::Cluster("no node has the key's slot")),
+            },
+            None => self.any_master(),
+        }
+    }
+
+    /// The node for a command: its slot's master, or for a command that only reads, perhaps a replica.
+    fn node_for(&mut self, command: &Command, slot: Option<u16>) -> Result<String> {
+        let only_reads = match self.table.find(command) {
+            Some(traits) => traits.has_flag("readonly"),
+            None => false,
+        };
+        if let (true, true, Some(slot)) = (self.reads_replicas, only_reads, slot) {
+            if self.watched.contains_key(&slot) {
+                // What is read here is meant to be what was there when WATCH ran, or newer.
+                return self.master_or_any(Some(slot));
+            }
+            self.turn = self.turn.wrapping_add(1);
+            if let Some(shard) = self.shard_of(slot) {
+                if !shard.replicas.is_empty() {
+                    return Ok(shard.replicas[self.turn % shard.replicas.len()].clone());
+                }
+            }
+        }
+        self.master_or_any(slot)
+    }
+
+    /// Runs a command where its key is.
+    fn run(&mut self, command: &Command) -> Result<Value> {
+        let slot = self.slot_of(command)?;
+        let mut asked: Option<String> = None;
+        let mut last = Error::Cluster("the key's slot keeps moving");
+        for attempt in 1..=MOST_TRIES {
+            let is_asked = asked.is_some();
+            let address = match asked.take() {
+                Some(address) => address,
+                None => match self.node_for(command, slot) {
+                    Ok(address) => address,
+                    Err(error) => {
+                        last = error;
+                        self.pause(attempt);
+                        continue;
+                    }
+                },
+            };
+            let node = match self.node(&address) {
+                Ok(node) => node,
+                // The command wasn't sent, so it can go elsewhere once another node has the slot.
+                Err(Error::Io(error)) => {
+                    last = Error::Io(error);
+                    self.pause(attempt);
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            let outcome = if is_asked { node.ask(command) } else { node.command(command) };
+            let error = match outcome {
+                Err(error) => error,
+                Ok(reply) => {
+                    if let (Effect::Watched, Some(slot)) = (command.effect(), slot) {
+                        self.watched.insert(slot, address);
+                    }
+                    return Ok(reply);
+                }
+            };
+            match redirect(&address, &error) {
+                // A transaction can't follow to a slot that is still moving, so WATCH waits.
+                Some(Redirect::Ask(_)) if command.effect() == Effect::Watched => self.pause(attempt),
+                Some(Redirect::Moved(slot, master)) => {
+                    // The other slots may have moved too.
+                    let _ = self.refresh();
+                    self.move_slot(slot, master);
+                }
+                Some(Redirect::Ask(address)) => asked = Some(address),
+                Some(Redirect::Wait) => thread::sleep(PAUSE.saturating_mul(attempt as u32)),
+                Some(Redirect::Down) => self.pause(attempt),
+                None => return Err(error),
+            }
+            last = error;
+        }
+        Err(last)
+    }
+
+    fn move_slot(&mut self, slot: u16, master: String) {
+        let place = match self.shards.iter().position(|shard| shard.master == master) {
+            Some(place) => place,
+            None => {
+                self.shards.push(Shard { master, replicas: Vec::new() });
+                self.shards.len() - 1
+            }
+        };
+        if let Some(slot) = self.slots.get_mut(slot as usize) {
+            *slot = Some(place);
+        }
+    }
+
+    fn pause(&mut self, attempt: usize) {
+        thread::sleep(PAUSE.saturating_mul(attempt as u32));
+        // A failure shows in the next attempt.
+        let _ = self.refresh();
+    }
+
+    /// Ends every WATCH.
+    fn unwatch(&mut self) -> Result<Value> {
+        for address in std::mem::take(&mut self.watched).into_values() {
+            if let Some(client) = self.clients.get_mut(&address) {
+                if client.is_watching() && client.is_ready() {
+                    client.command(&cmd("UNWATCH"))?;
+                }
+            }
+        }
+        Ok(Value::Status("OK".to_string()))
+    }
+
+    /// Runs a command on several nodes and makes one reply of theirs.
+    fn run_on(&mut self, addresses: &[String], command: &Command, policy: Option<String>) -> Result<Value> {
+        if command.word(0) == "RANDOMKEY" {
+            // Any key will do, but some nodes may have none.
+            for address in addresses {
+                match self.node(address)?.command(command)? {
+                    Value::Null => {}
+                    key => return Ok(key),
+                }
+            }
+            return Ok(Value::Null);
+        }
+        if policy.as_deref() == Some("special") {
+            return Err(Error::Refused("a cluster has no single answer to it, so ask a node by `node`"));
+        }
+        let mut replies = Vec::new();
+        let mut last = Error::Cluster("no node has any slots");
+        for address in addresses {
+            match self.node(address)?.command(command) {
+                Ok(reply) => replies.push(reply),
+                Err(error) if policy.as_deref() == Some("one_succeeded") => last = error,
+                Err(error) => return Err(error),
+            }
+        }
+        if replies.is_empty() {
+            return Err(last);
+        }
+        combine(replies, policy.as_deref())
+    }
+
+    /// Splits a command such as `mget` by the slots of its keys.
+    fn run_split(&mut self, command: &Command, keys: &[usize], step: usize, policy: Option<String>) -> Result<Value> {
+        let words = command.words();
+        let first = keys[0];
+        let mut groups: BTreeMap<u16, Vec<usize>> = BTreeMap::new();
+        for key in keys {
+            groups.entry(slot(&words[*key])).or_default().push(*key);
+        }
+        let mut replies = Vec::new();
+        let mut in_place: Vec<Value> = vec![Value::Null; keys.len()];
+        for places in groups.values() {
+            let mut part = Command { arguments: words[..first].to_vec() };
+            for place in places {
+                part.arguments.extend_from_slice(&words[*place..(*place + step).min(words.len())]);
+            }
+            let reply = self.run(&part)?;
+            if policy.is_some() {
+                replies.push(reply);
+                continue;
+            }
+            // One item for each key, in the keys' order.
+            for (place, item) in places.iter().zip(Vec::<Value>::from_value(reply)?) {
+                in_place[(*place - first) / step] = item;
+            }
+        }
+        match policy {
+            Some(policy) => combine(replies, Some(&policy)),
+            None => Ok(Value::Array(in_place)),
+        }
+    }
+
+    fn run_any(&mut self, command: &Command) -> Result<Value> {
+        if command.effect() == Effect::Unwatched {
+            return self.unwatch();
+        }
+        let (response, keys, step) = match self.table.find(command) {
+            Some(traits) => (
+                traits.tip("response_policy").map(|policy| policy.to_string()),
+                traits.fixed_keys(command),
+                traits.key_step(),
+            ),
+            None => return self.run(command),
+        };
+        match self.request_policy(command) {
+            Request::Shards => {
+                let masters = self.masters();
+                self.run_on(&masters, command, response)
+            }
+            Request::Nodes => {
+                let mut nodes = self.masters();
+                nodes.extend(self.replicas());
+                self.run_on(&nodes, command, response)
+            }
+            Request::Split => self.run_split(command, &keys, step, response),
+            Request::Special => {
+                Err(Error::Refused("a cluster has no single answer to it, so ask a node by `node`"))
+            }
+            Request::One => self.run(command),
+        }
+    }
+
+    fn request_policy(&self, command: &Command) -> Request {
+        let traits = match self.table.find(command) {
+            Some(traits) => traits,
+            None => return Request::One,
+        };
+        match traits.tip("request_policy") {
+            Some("all_shards") => Request::Shards,
+            Some("all_nodes") => Request::Nodes,
+            // Redis would have MSETNX split too, but then one node could set its keys while another doesn't.
+            Some("multi_shard") if command.word(0) != "MSETNX" => {
+                let slots: BTreeSet<u16> =
+                    traits.fixed_keys(command).into_iter().map(|place| slot(&command.words()[place])).collect();
+                if slots.len() > 1 { Request::Split } else { Request::One }
+            }
+            Some("special") => Request::Special,
+            _ => Request::One,
+        }
+    }
+
+    /// Like `run_any`, with Redis's own errors as replies.
+    fn reply_to(&mut self, command: &Command) -> Result<Value> {
+        match self.run_any(command) {
+            Err(Error::Redis(message)) => Ok(Value::Error(message)),
+            outcome => outcome,
+        }
+    }
+
+    /// Runs commands that each go to one node, those for the same node together. `places` are theirs.
+    fn run_batch(&mut self, commands: &[Command], places: &[usize], replies: &mut [Value]) -> Result<()> {
+        let mut groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        let mut left = BTreeSet::new();
+        for place in places {
+            let slot = self.slot_of(&commands[*place])?;
+            match self.node_for(&commands[*place], slot) {
+                Ok(address) if places.len() > 1 => groups.entry(address).or_default().push(*place),
+                _ => {
+                    left.insert(*place);
+                }
+            }
+        }
+        for (address, group) in groups {
+            let part: Vec<Command> = group.iter().map(|place| commands[*place].clone()).collect();
+            let node = match self.node(&address) {
+                Ok(node) => node,
+                Err(_) => {
+                    // Nothing was sent, so each command can find its own way.
+                    left.extend(group);
+                    continue;
+                }
+            };
+            for (place, reply) in group.into_iter().zip(node.pipeline(&part)?) {
+                let error = match &reply {
+                    Value::Error(message) => redirect(&address, &Error::Redis(message.clone())),
+                    _ => None,
+                };
+                if error.is_some() {
+                    left.insert(place);
+                }
+                replies[place] = reply;
+            }
+        }
+        for place in left {
+            replies[place] = self.reply_to(&commands[place])?;
+        }
+        Ok(())
+    }
+}
+
+/// Where a command runs.
+enum Request {
+    One,
+    Shards,
+    Nodes,
+    /// On each node that has some of its keys.
+    Split,
+    Special,
+}
+
+impl Connection for Cluster {
+    /// Commands for the same key run in their order, and so does everything around a command for several nodes. Other
+    /// commands may overtake each other. If a node fails in between, others may have run theirs.
+    fn pipeline(&mut self, commands: &[Command]) -> Result<Vec<Value>> {
+        for command in commands {
+            match command.effect() {
+                Effect::Nothing | Effect::Watched | Effect::Unwatched => {}
+                Effect::Remembered | Effect::Unanswered => {
+                    return Err(Error::Refused("the command is for one connection, and a cluster has several"));
+                }
+            }
+        }
+        let mut replies = vec![Value::Null; commands.len()];
+        let mut batch = Vec::new();
+        for (i, command) in commands.iter().enumerate() {
+            if command.effect() == Effect::Nothing && matches!(self.request_policy(command), Request::One) {
+                batch.push(i);
+                continue;
+            }
+            self.run_batch(commands, &std::mem::take(&mut batch), &mut replies)?;
+            replies[i] = self.reply_to(command)?;
+        }
+        self.run_batch(commands, &batch, &mut replies)?;
+        Ok(replies)
+    }
+
+    /// Every key has to be in one slot, those under WATCH too. Keys are if they have the same part in braces, as in
+    /// `{user:1}:name`. None can also mean that the connection or the slot that was watched is gone.
+    fn transaction(&mut self, commands: &[Command]) -> Result<Option<Vec<Value>>> {
+        let mut slots: BTreeSet<u16> = self.watched.keys().cloned().collect();
+        for command in commands {
+            slots.extend(self.slot_of(command)?);
+        }
+        if slots.len() > 1 {
+            return Err(Error::Refused("a transaction's keys have to be in one slot"));
+        }
+        let slot = slots.into_iter().next();
+        let mut last = Error::Cluster("the key's slot keeps moving");
+        for attempt in 1..=MOST_TRIES {
+            let address = match self.master_or_any(slot) {
+                Ok(address) => address,
+                Err(error) => {
+                    last = error;
+                    self.pause(attempt);
+                    continue;
+                }
+            };
+            let watched = self.watched.values().next().cloned();
+            let node = match self.node(&address) {
+                Ok(node) => node,
+                Err(Error::Io(error)) => {
+                    last = Error::Io(error);
+                    self.pause(attempt);
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            // Without the connection that watched, a change could have been missed.
+            if watched.is_some() && (watched != Some(address.clone()) || !node.is_watching()) {
+                self.unwatch()?;
+                return Ok(None);
+            }
+            let outcome = node.transaction(commands);
+            if !matches!(outcome, Err(Error::Refused(_))) {
+                self.watched.clear();
+            }
+            match outcome {
+                // A refusal to queue a command means that none of them ran.
+                Err(error) if redirect(&address, &error).is_some() => {
+                    if watched.is_some() {
+                        return Ok(None);
+                    }
+                    last = error;
+                    self.pause(attempt);
+                }
+                outcome => return outcome,
+            }
+        }
+        Err(last)
+    }
+}
+
+fn at(options: &Options, address: &str) -> Options {
+    Options { address: Address::Tcp(address.to_string()), ..options.clone() }
+}
+
+fn connect(options: &Options, address: &str) -> Result<Client> {
+    Client::connect(&at(options, address))
+}
+
+fn host_of(address: &str) -> &str {
+    match address.rsplit_once(':') {
+        Some((host, _)) => host,
+        None => address,
+    }
+}
+
+/// An IPv6 address needs brackets in front of a port.
+fn join(host: &str, port: &str) -> String {
+    if host.contains(':') && !host.starts_with('[') { format!("[{host}]:{port}") } else { format!("{host}:{port}") }
+}
+
+/// Reads a node of CLUSTER SLOTS. One without a host has that of the node that was asked.
+fn node_address(asked: &str, node: Value) -> Result<String> {
+    let mut fields = Vec::<Value>::from_value(node)?.into_iter();
+    match (fields.next(), fields.next()) {
+        (Some(host), Some(port)) => {
+            let host = Option::<String>::from_value(host)?.unwrap_or_default();
+            let port = u16::from_value(port)?.to_string();
+            Ok(join(if host.is_empty() || host == "?" { host_of(asked) } else { &host }, &port))
+        }
+        _ => Err(Error::Type("a cluster's node")),
+    }
+}
+
+/// Reads an error such as `MOVED 3999 127.0.0.1:6381`.
+fn redirect(asked: &str, error: &Error) -> Option<Redirect> {
+    let message = match error {
+        Error::Redis(message) => message,
+        _ => return None,
+    };
+    let mut words = message.split(' ');
+    let kind = words.next()?;
+    match kind {
+        "TRYAGAIN" => return Some(Redirect::Wait),
+        "CLUSTERDOWN" => return Some(Redirect::Down),
+        "MOVED" | "ASK" => {}
+        _ => return None,
+    }
+    let slot = words.next()?.parse::<u16>().ok()?;
+    let (host, port) = words.next()?.rsplit_once(':')?;
+    let address = join(if host.is_empty() { host_of(asked) } else { host }, port);
+    Some(if kind == "ASK" { Redirect::Ask(address) } else { Redirect::Moved(slot, address) })
+}
+
+/// Makes one reply of several nodes', as the command's response policy says.
+fn combine(replies: Vec<Value>, policy: Option<&str>) -> Result<Value> {
+    let numbers = |replies: Vec<Value>| -> Result<Vec<i64>> {
+        let mut numbers = Vec::new();
+        for reply in replies {
+            numbers.push(i64::from_value(reply)?);
+        }
+        Ok(numbers)
+    };
+    match policy {
+        Some("agg_sum") => Ok(Value::Integer(numbers(replies)?.into_iter().sum())),
+        Some("agg_min") => Ok(Value::Integer(numbers(replies)?.into_iter().min().unwrap_or(0))),
+        Some("agg_max") => Ok(Value::Integer(numbers(replies)?.into_iter().max().unwrap_or(0))),
+        Some("agg_logical_and") => logical(replies, |a, b| a && b),
+        Some("agg_logical_or") => logical(replies, |a, b| a || b),
+        Some(_) => match replies.into_iter().next() {
+            Some(reply) => Ok(reply),
+            None => Ok(Value::Null),
+        },
+        // Lists such as that of `keys` become one list.
+        None => {
+            let mut all = Vec::new();
+            for reply in replies {
+                match reply {
+                    Value::Array(items) | Value::Set(items) => all.extend(items),
+                    reply => return Ok(reply),
+                }
+            }
+            Ok(Value::Array(all))
+        }
+    }
+}
+
+/// Combines truth values, or lists of them by their places.
+fn logical(replies: Vec<Value>, both: fn(bool, bool) -> bool) -> Result<Value> {
+    let mut all: Option<Vec<bool>> = None;
+    let mut is_list = true;
+    for reply in replies {
+        let items = match reply {
+            Value::Array(items) => Vec::<bool>::from_value(Value::Array(items))?,
+            reply => {
+                is_list = false;
+                vec![bool::from_value(reply)?]
+            }
+        };
+        all = Some(match all {
+            Some(all) => all.into_iter().zip(items).map(|(a, b)| both(a, b)).collect(),
+            None => items,
+        });
+    }
+    let mut numbers: Vec<Value> = all.unwrap_or_default().into_iter().map(|is| Value::Integer(is as i64)).collect();
+    if is_list { Ok(Value::Array(numbers)) } else { Ok(numbers.pop().unwrap_or(Value::Null)) }
+}

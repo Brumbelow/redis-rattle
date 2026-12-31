@@ -1,0 +1,212 @@
+//! What the server says of its commands: where their keys are, and how a cluster runs them.
+
+#![dialect(Rust)]
+
+use crate::command::{Command, cmd};
+use crate::connection::Connection;
+use crate::error::{Error, Result};
+use crate::from_value::FromValue;
+use crate::value::Value;
+use std::collections::{BTreeMap, HashMap};
+
+/// The server's answer to COMMAND.
+pub(crate) struct Table {
+    commands: HashMap<String, Traits>,
+}
+
+pub(crate) struct Traits {
+    pub(crate) flags: Vec<String>,
+    /// The first key's place, the last one's, and the step between them. A negative last place counts from the end.
+    first: i64,
+    last: i64,
+    step: i64,
+    /// Redis 7 and later say more: how a cluster's client should run the command, and how to find any key.
+    pub(crate) tips: Option<Vec<String>>,
+    places: Vec<Place>,
+}
+
+/// Where to find a command's first key.
+struct Place {
+    start: Start,
+    /// Where the number of keys is, from the start on, and where the keys are. None if the start is the first key.
+    counted: Option<(usize, usize)>,
+}
+
+enum Start {
+    At(usize),
+    /// Behind a word, which is searched for from a place on.
+    Behind(String, i64),
+}
+
+impl Table {
+    pub(crate) fn read<C: Connection>(connection: &mut C) -> Result<Table> {
+        let mut table = Table { commands: HashMap::new() };
+        for entry in connection.query::<Vec<Value>>(&cmd("COMMAND"))? {
+            table.add(entry)?;
+        }
+        Ok(table)
+    }
+
+    fn add(&mut self, entry: Value) -> Result<()> {
+        let mut fields = Vec::<Value>::from_value(entry)?.into_iter();
+        let mut next = || match fields.next() {
+            Some(field) => Ok(field),
+            None => Err(Error::Type("a command's traits")),
+        };
+        let name = String::from_value(next()?)?;
+        let _arity = next()?;
+        let flags = Vec::from_value(next()?)?;
+        let first = i64::from_value(next()?)?;
+        let last = i64::from_value(next()?)?;
+        let step = i64::from_value(next()?)?;
+        let _categories = fields.next();
+        let tips = match fields.next() {
+            Some(tips) => Some(Vec::from_value(tips)?),
+            None => None,
+        };
+        let mut places = Vec::new();
+        if let Some(specs) = fields.next() {
+            for spec in Vec::<Value>::from_value(specs)? {
+                places.extend(place(spec)?);
+            }
+        }
+        if let Some(subcommands) = fields.next() {
+            for subcommand in Vec::<Value>::from_value(subcommands)? {
+                self.add(subcommand)?;
+            }
+        }
+        self.commands.insert(name.to_ascii_uppercase(), Traits { flags, first, last, step, tips, places });
+        Ok(())
+    }
+
+    /// Whether the server says how a cluster's client should run its commands. Redis 7 is the first that does.
+    pub(crate) fn has_tips(&self) -> bool {
+        self.commands.values().any(|traits| traits.tips.is_some())
+    }
+
+    /// The traits of a command or of its subcommand.
+    pub(crate) fn find(&self, command: &Command) -> Option<&Traits> {
+        let name = command.word(0);
+        self.commands.get(&format!("{name}|{}", command.word(1))).or_else(|| self.commands.get(&name))
+    }
+}
+
+impl Traits {
+    pub(crate) fn has_flag(&self, flag: &str) -> bool {
+        self.flags.iter().any(|other| other == flag)
+    }
+
+    /// The value of a tip such as `request_policy:all_shards`.
+    pub(crate) fn tip(&self, name: &str) -> Option<&str> {
+        for tip in self.tips.as_ref()? {
+            if let Some((start, value)) = tip.split_once(':') {
+                if start == name {
+                    return Some(value);
+                }
+            }
+        }
+        None
+    }
+
+    /// The places of the keys, if they are the same in every such command.
+    pub(crate) fn fixed_keys(&self, command: &Command) -> Vec<usize> {
+        let count = command.words().len() as i64;
+        let last = if self.last < 0 { count + self.last } else { self.last };
+        let mut keys = Vec::new();
+        let mut at = self.first;
+        while self.first > 0 && self.step > 0 && at <= last && at < count {
+            keys.push(at as usize);
+            at += self.step;
+        }
+        keys
+    }
+
+    /// How far it is from one key to the next.
+    pub(crate) fn key_step(&self) -> usize {
+        self.step.max(1) as usize
+    }
+
+    pub(crate) fn first_key<'a>(&self, command: &'a Command) -> Option<&'a Vec<u8>> {
+        if self.first > 0 {
+            return command.words().get(self.first as usize);
+        }
+        self.places.iter().find_map(|place| place.find(command))
+    }
+
+    /// Whether only the server knows where the keys are.
+    pub(crate) fn hides_keys(&self) -> bool {
+        self.first <= 0 && self.places.is_empty() && self.has_flag("movablekeys")
+    }
+}
+
+impl Place {
+    fn find<'a>(&self, command: &'a Command) -> Option<&'a Vec<u8>> {
+        let start = match &self.start {
+            Start::At(index) => *index,
+            Start::Behind(word, from) => behind(command, word, *from)?,
+        };
+        match self.counted {
+            Some((count, first)) => {
+                let count = command.words().get(start.checked_add(count)?)?;
+                let count = String::from_utf8_lossy(count).parse::<u64>().ok()?;
+                if count == 0 { None } else { command.words().get(start.checked_add(first)?) }
+            }
+            None => command.words().get(start),
+        }
+    }
+}
+
+/// The place behind a word. A negative `from` counts from the end, and the search then goes backwards.
+fn behind(command: &Command, word: &str, from: i64) -> Option<usize> {
+    let count = command.words().len();
+    if from >= 0 {
+        return (from as usize..count).find(|i| command.word(*i) == word).map(|i| i + 1);
+    }
+    let end = count.checked_sub(from.unsigned_abs() as usize)?;
+    (0..=end).rev().find(|i| command.word(*i) == word).map(|i| i + 1)
+}
+
+/// Reads a key specification, as Redis's documentation describes. None if it is one that can't be followed.
+fn place(spec: Value) -> Result<Option<Place>> {
+    let mut spec = BTreeMap::<String, Value>::from_value(spec)?;
+    let (start, mut search) = part(spec.remove("begin_search"))?;
+    let (way, mut find) = part(spec.remove("find_keys"))?;
+    let start = match start.as_str() {
+        "index" => Start::At(number(search.remove("index"))? as usize),
+        "keyword" => match search.remove("keyword") {
+            Some(word) => {
+                Start::Behind(String::from_value(word)?.to_ascii_uppercase(), number(search.remove("startfrom"))?)
+            }
+            None => return Ok(None),
+        },
+        _ => return Ok(None),
+    };
+    match way.as_str() {
+        "range" => Ok(Some(Place { start, counted: None })),
+        "keynum" => {
+            let count = number(find.remove("keynumidx"))? as usize;
+            let first = number(find.remove("firstkey"))? as usize;
+            Ok(Some(Place { start, counted: Some((count, first)) }))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// A part's type and what goes with it.
+fn part(value: Option<Value>) -> Result<(String, BTreeMap<String, Value>)> {
+    let mut part = match value {
+        Some(value) => BTreeMap::<String, Value>::from_value(value)?,
+        None => return Err(Error::Type("a key specification")),
+    };
+    match (part.remove("type"), part.remove("spec")) {
+        (Some(kind), Some(spec)) => Ok((String::from_value(kind)?, BTreeMap::from_value(spec)?)),
+        _ => Err(Error::Type("a key specification")),
+    }
+}
+
+fn number(value: Option<Value>) -> Result<i64> {
+    match value {
+        Some(value) => i64::from_value(value),
+        None => Err(Error::Type("a key specification")),
+    }
+}

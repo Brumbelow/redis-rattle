@@ -1,0 +1,33 @@
+//! Which of a cluster's slots a key is in.
+
+#![dialect(Rust)]
+
+pub const SLOTS: u16 = 16384;
+
+/// The slot of a key. If it has a part in braces, only that counts.
+pub fn slot(key: &[u8]) -> u16 {
+    crc16(tag(key)) % SLOTS
+}
+
+fn tag(key: &[u8]) -> &[u8] {
+    let start = match key.iter().position(|byte| *byte == b'{') {
+        Some(brace) => brace + 1,
+        None => return key,
+    };
+    match key[start..].iter().position(|byte| *byte == b'}') {
+        Some(size) if size > 0 => &key[start..start + size],
+        _ => key,
+    }
+}
+
+/// CRC-16/XMODEM.
+fn crc16(bytes: &[u8]) -> u16 {
+    let mut crc: u16 = 0;
+    for byte in bytes {
+        crc ^= (*byte as u16) << 8;
+        for _ in 0..8 {
+            crc = if crc & 0x8000 != 0 { (crc << 1) ^ 0x1021 } else { crc << 1 };
+        }
+    }
+    crc
+}
