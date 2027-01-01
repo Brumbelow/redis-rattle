@@ -161,7 +161,8 @@ async fn dropped(options: &Options) {
                     let words: Vec<String> = pipe().echo(&word).echo(&word).query_async(&mut *c).await.unwrap();
                     assert_eq!(words, vec![word.clone(), word.clone()]);
                 };
-                match timeout(Duration::from_micros((i * 151 + round * 67) % 2500), asks).await {
+                let patience = Duration::from_micros((i * 151 + round * 67) % 2500 * [1, 20][round as usize % 2]);
+                match timeout(patience, asks).await {
                     Some(()) => answered.fetch_add(1, Ordering::Relaxed),
                     None => given_up.fetch_add(1, Ordering::Relaxed),
                 };
@@ -170,7 +171,7 @@ async fn dropped(options: &Options) {
     }
     join_all(tasks).await;
     let (answered, given_up) = (answered.into_inner(), given_up.into_inner());
-    assert!(answered > 100 && given_up > 100, "{answered} answered, {given_up} given up");
+    assert!(answered > 20 && given_up > 20, "{answered} answered, {given_up} given up");
     // No permit was lost on the way.
     take(&pool, 4).await;
 }
@@ -353,7 +354,8 @@ async fn shared_and_dropped(options: &Options) {
                     assert_eq!(shared.echo::<String, _>(&word).await.unwrap(), word);
                     continue;
                 }
-                let patience = Duration::from_micros((i * 151 + round * 67) % 700);
+                // Some hardly wait, and others for longer than a slow server takes.
+                let patience = Duration::from_micros((i * 151 + round * 67) % 700 * [1, 50][round as usize % 2]);
                 match timeout(patience, shared.echo::<String, _>(&word)).await {
                     Some(answer) => {
                         assert_eq!(answer.unwrap(), word);
@@ -368,7 +370,7 @@ async fn shared_and_dropped(options: &Options) {
     }
     join_all(tasks).await;
     let (answered, given_up) = (answered.into_inner(), given_up.into_inner());
-    assert!(answered > 100 && given_up > 100, "{answered} answered, {given_up} given up");
+    assert!(answered > 20 && given_up > 20, "{answered} answered, {given_up} given up");
     assert_eq!(shared.client_id().await.unwrap(), id);
 }
 

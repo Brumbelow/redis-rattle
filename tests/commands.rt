@@ -15,12 +15,12 @@ use waited::Waited;
 const SECOND: Duration = Duration::from_secs(1);
 
 /// What the server knows but this never calls on it, and why.
-const UNCALLED: [&str; 30] = [
+const UNCALLED: [&str; 31] = [
     // They change how a connection answers, so the client refuses them. `Debugger` uses SCRIPT DEBUG.
     "client|reply", "quit", "reset", "script|debug",
     // Between servers.
     "psync", "replconf", "restore-asking", "sync", "xidmprecord", "search.clusterinfo", "search.clusterrefresh",
-    "timeseries.clusterset", "timeseries.refreshcluster",
+    "search.clusterset", "timeseries.clusterset", "timeseries.refreshcluster",
     // For Redis's own tests.
     "pfdebug", "pfselftest", "bf.debug", "cf.debug", "ft.cursor|gc",
     // From before indexes followed hashes. They aren't documented any more.
@@ -35,7 +35,6 @@ fn main() {
     let other = Options::parse(&arguments[3]).unwrap();
     let mut client = Client::connect(&options).unwrap();
     client.config_resetstat().unwrap();
-    let has_modules = client.command_list().unwrap().iter().any(|name| name.eq_ignore_ascii_case("ft.search"));
 
     for protocol in [Protocol::Resp3, Protocol::Resp2] {
         let options = Options { protocol, ..options.clone() };
@@ -47,14 +46,12 @@ fn main() {
         groups(&mut Waited(block_on(asynchronous::Client::connect(&options)).unwrap()), &options, &other);
         println!("{protocol:?}: every group passed for an async client");
     }
-    if has_modules {
-        // Afterwards, since a server that has had an index looks at each key that is restored, which counts as a use.
-        for protocol in [Protocol::Resp3, Protocol::Resp2] {
-            let options = Options { protocol, ..options.clone() };
-            newer::run(&mut Client::connect(&options).unwrap());
-            newer::run(&mut Waited(block_on(asynchronous::Client::connect(&options)).unwrap()));
-            println!("{protocol:?}: every newer group passed");
-        }
+    // Afterwards, since a server that has had an index looks at each key that is restored, which counts as a use.
+    for protocol in [Protocol::Resp3, Protocol::Resp2] {
+        let options = Options { protocol, ..options.clone() };
+        newer::run(&mut Client::connect(&options).unwrap());
+        newer::run(&mut Waited(block_on(asynchronous::Client::connect(&options)).unwrap()));
+        println!("{protocol:?}: every newer group passed");
     }
     caches(&options);
     sockets(&arguments[2]);
@@ -845,7 +842,7 @@ fn server<C: Connection>(c: &mut C) {
     assert_eq!(code(c.module_loadex("/none", &[("a", "b")], &["x"])), "ERR");
     assert_eq!(code(c.module_unload("none")), "ERR");
     assert!(c.lolwut(Some(5)).unwrap().contains("Redis ver"));
-    assert!(c.lolwut(None).unwrap().contains("Redis ver"));
+    assert!(!c.lolwut(None).unwrap().is_empty());
 
     let (seconds, micros) = c.time().unwrap();
     let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs() as i64;

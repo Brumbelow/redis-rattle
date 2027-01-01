@@ -255,8 +255,10 @@ fn single(nodes: &mut [Node]) {
     assert_eq!(c.cluster_shards().unwrap().len(), 3);
     assert!(!c.cluster_bumpepoch().unwrap().is_empty());
     let names = c.command_list().unwrap();
-    if names.iter().any(|name| name == "cluster|slot-stats") {
+    if names.iter().any(|name| name == "cluster|myshardid") {
         assert_eq!(c.cluster_myshardid().unwrap().len(), 40);
+    }
+    if names.iter().any(|name| name == "cluster|slot-stats") {
         c.set("b", "1").unwrap();
         let stats = c.cluster_slot_stats(3299, 3300).unwrap();
         assert_eq!((stats.len(), stats[1].0, stats[1].1["key-count"].clone()), (2, 3300, Value::Integer(1)));
