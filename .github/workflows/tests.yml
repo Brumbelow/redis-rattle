@@ -5,7 +5,7 @@ on:
     branches: [main]
   pull_request:
   schedule:
-    # Versions of Redis get new patches, and each run takes the latest.
+    # The image of each version has its latest patch.
     - cron: '0 6 * * 1'
 
 permissions:
@@ -24,6 +24,7 @@ jobs:
   test:
     name: Redis ${{ matrix.redis }}
     runs-on: ubuntu-24.04
+    container: redis:${{ matrix.redis }}
     timeout-minutes: 15
     strategy:
       fail-fast: false
@@ -32,20 +33,11 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Install Redis
-        env:
-          VERSION: ${{ matrix.redis }}
+      - name: Install what the tests need
         run: |
-          # Ubuntu has 7.0 itself.
-          if [ "$VERSION" != 7.0 ]; then
-            curl -fsSL https://packages.redis.io/gpg | sudo gpg --dearmor -o /usr/share/keyrings/redis.gpg
-            echo 'deb [signed-by=/usr/share/keyrings/redis.gpg] https://packages.redis.io/deb noble main' |
-              sudo tee /etc/apt/sources.list.d/redis.list
-          fi
-          sudo apt-get update
-          latest=$(apt-cache madison redis-server | awk '{print $3}' | grep -m1 ":$VERSION\.")
-          sudo apt-get install -y libssl-dev "redis-server=$latest" "redis-tools=$latest"
-          redis-server --version | grep -F "v=$VERSION."
+          apt-get update
+          apt-get install -y curl gcc libc6-dev libssl-dev openssl python3 xz-utils
+          redis-server --version
 
       - name: Get Rattle
         run: |
@@ -55,4 +47,10 @@ jobs:
           tar xf rattle.tar.xz -C ../rattle
 
       - name: Test
-        run: tests/run.sh --unproved
+        env:
+          REDIS_MODULES: /usr/local/lib/redis/modules
+        run: |
+          # Redis has come with its modules since 8.0.
+          [[ ${{ matrix.redis }} == 7.* ]] || ls "$REDIS_MODULES"/*.so
+          tests/run.sh --unproved
+        shell: bash
