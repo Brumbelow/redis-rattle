@@ -5,6 +5,8 @@ A Redis client for [Rattle](https://github.com/anthropics/rattle). Experimental.
 [Installation](#installation) | [Supported Redis versions](#supported-redis-versions) | [Usage](#usage) |
 [Async](#async) | [TLS](#tls)
 
+[How does it compare?](BENCHMARKS.md)
+
 ## Installation
 
 Start a Redis with Docker:
