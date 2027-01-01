@@ -15,12 +15,22 @@ Start a Redis with Docker:
 docker run -p 6379:6379 -it redis:latest
 ```
 
-Then build your program with the library. This needs x86-64 Linux and a bootstrapped checkout of Rattle, whose `rattle`
-folder is `RATTLE`:
+To see the client at work, run `tour` from the
+[latest release](https://github.com/Brumbelow/redis-rattle/releases/latest). It is
+[examples/tour.rt](examples/tour.rt), proved and built for x86-64 Linux, and doesn't need Rattle:
 
 ```bash
-git clone https://github.com/Brumbelow/redis-rattle.git
-cd redis-rattle
+curl -LO https://github.com/Brumbelow/redis-rattle/releases/latest/download/tour
+chmod +x tour
+./tour
+```
+
+To build your own program with the library, get the release's source. This needs x86-64 Linux and a bootstrapped
+checkout of Rattle, whose `rattle` folder is `RATTLE`:
+
+```bash
+curl -L https://github.com/Brumbelow/redis-rattle/archive/refs/tags/v0.1.0.tar.gz | tar xz
+cd redis-rattle-0.1.0
 RATTLE=../rattle/rattle ./build.sh my_program.rt
 ```
 
