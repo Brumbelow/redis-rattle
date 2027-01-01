@@ -1,0 +1,58 @@
+name: Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    # Versions of Redis get new patches, and each run takes the latest.
+    - cron: '0 6 * * 1'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Bootstrapping Rattle takes hours, so this has its compiler and standard library already built.
+  RATTLE_BUILD: https://github.com/Brumbelow/redis-rattle/releases/download/rattle-3237c14/rattle-3237c14.tar.xz
+  RATTLE_SHA256: f053b2baa75150636b52f8fd721e3ed34abefe87358b5a757e657f63b0a092c8
+
+jobs:
+  test:
+    name: Redis ${{ matrix.redis }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        redis: ['7.0', '7.2', '7.4', '8.0', '8.2', '8.4', '8.6', '8.8', '8.10', '8.12']
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Redis
+        env:
+          VERSION: ${{ matrix.redis }}
+        run: |
+          # Ubuntu has 7.0 itself.
+          if [ "$VERSION" != 7.0 ]; then
+            curl -fsSL https://packages.redis.io/gpg | sudo gpg --dearmor -o /usr/share/keyrings/redis.gpg
+            echo 'deb [signed-by=/usr/share/keyrings/redis.gpg] https://packages.redis.io/deb noble main' |
+              sudo tee /etc/apt/sources.list.d/redis.list
+          fi
+          sudo apt-get update
+          latest=$(apt-cache madison redis-server | awk '{print $3}' | grep -m1 ":$VERSION\.")
+          sudo apt-get install -y libssl-dev "redis-server=$latest" "redis-tools=$latest"
+          redis-server --version | grep -F "v=$VERSION."
+
+      - name: Get Rattle
+        run: |
+          curl -fsSL -o rattle.tar.xz "$RATTLE_BUILD"
+          echo "$RATTLE_SHA256  rattle.tar.xz" | sha256sum -c
+          mkdir ../rattle
+          tar xf rattle.tar.xz -C ../rattle
+
+      - name: Test
+        run: tests/run.sh --unproved
