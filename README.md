@@ -1,6 +1,6 @@
 # redis-rattle
 
-A Redis client for [Rattle](https://github.com/anthropics/rattle). Experimental.
+A Redis® client for [Rattle](https://github.com/anthropics/rattle). Experimental.
 
 [Installation](#installation) | [Supported Redis versions](#supported-redis-versions) | [Usage](#usage) |
 [Async](#async) | [TLS](#tls)
@@ -144,3 +144,6 @@ let mut client = Client::connect(&redis_tls::parse("rediss://redis.example.com")
 ## License
 
 [MIT](LICENSE)
+
+This project isn't endorsed, supported or certified by Redis. Redis is a registered trademark of Redis Ltd. Any rights
+therein are reserved to Redis Ltd.
