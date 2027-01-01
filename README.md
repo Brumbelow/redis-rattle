@@ -1,5 +1,7 @@
 # redis-rattle
 
+[![Tests](https://github.com/Brumbelow/redis-rattle/actions/workflows/tests.yml/badge.svg)](https://github.com/Brumbelow/redis-rattle/actions/workflows/tests.yml)
+
 A Redis® client for [Rattle](https://github.com/anthropics/rattle). Experimental.
 
 [Installation](#installation) | [Supported Redis versions](#supported-redis-versions) | [Usage](#usage) |
@@ -44,9 +46,11 @@ it out and takes seconds. `tests/run.sh` runs the tests, on servers of its own i
 
 | Redis | |
 |---|---|
-| 8.0 to 8.12 | Every command, also of the modules. Tested with 8.12.2. |
-| 7.0 to 7.4 | Every command. Tested with 7.0.15. |
+| 8.0 to 8.12 | Every command, also of the modules. |
+| 7.0 to 7.4 | Every command. |
 | 6.2 and older | Not tested. No clusters. |
+
+Each minor version from 7.0 on is [tested](.github/workflows/tests.yml) with its latest patch.
 
 It speaks RESP3, or RESP2 with a server that is too old for it.
 
