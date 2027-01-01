@@ -161,7 +161,7 @@ async fn dropped(options: &Options) {
                     let words: Vec<String> = pipe().echo(&word).echo(&word).query_async(&mut *c).await.unwrap();
                     assert_eq!(words, vec![word.clone(), word.clone()]);
                 };
-                let patience = Duration::from_micros((i * 151 + round * 67) % 2500 * [1, 20][round as usize % 2]);
+                let patience = patience((i * 151 + round * 67) % 2500, round);
                 match timeout(patience, asks).await {
                     Some(()) => answered.fetch_add(1, Ordering::Relaxed),
                     None => given_up.fetch_add(1, Ordering::Relaxed),
@@ -338,6 +338,11 @@ async fn shared(options: &Options) {
     other.flushall(Flush::Now).await.unwrap();
 }
 
+/// How long a caller waits: less than any server takes, about as long, or longer than a slow one does.
+fn patience(micros: u64, round: u64) -> Duration {
+    Duration::from_micros([micros / 100, micros, micros * 50][round as usize % 3])
+}
+
 /// A reply whose caller has gone reaches nobody, and the others go on.
 async fn shared_and_dropped(options: &Options) {
     let shared = Shared::connect(options).await.unwrap();
@@ -354,8 +359,7 @@ async fn shared_and_dropped(options: &Options) {
                     assert_eq!(shared.echo::<String, _>(&word).await.unwrap(), word);
                     continue;
                 }
-                // Some hardly wait, and others for longer than a slow server takes.
-                let patience = Duration::from_micros((i * 151 + round * 67) % 700 * [1, 50][round as usize % 2]);
+                let patience = patience((i * 151 + round * 67) % 700, round);
                 match timeout(patience, shared.echo::<String, _>(&word)).await {
                     Some(answer) => {
                         assert_eq!(answer.unwrap(), word);
