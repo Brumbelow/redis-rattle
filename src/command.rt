@@ -82,6 +82,10 @@ pub(crate) enum Wait {
     Forever,
 }
 
+/// The lengths of the words that `effect` and `wait` look for with `upper`.
+const SHORTEST: usize = 4;
+const LONGEST: usize = 12;
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Command {
     pub(crate) arguments: Vec<Vec<u8>>,
@@ -95,7 +99,10 @@ pub fn cmd(name: &str) -> Command {
 impl Command {
     /// A subcommand is an argument, as in `Command::new("CONFIG").arg("GET")`.
     pub fn new(name: &str) -> Command {
-        Command { arguments: vec![name.to_argument()] }
+        // Most commands have no more.
+        let mut arguments = Vec::with_capacity(4);
+        arguments.push(name.to_argument());
+        Command { arguments }
     }
 
     pub fn arg<T: Argument>(mut self, argument: T) -> Command {
@@ -146,6 +153,7 @@ impl Command {
         &self.arguments
     }
 
+    /// A word in upper case.
     pub(crate) fn word(&self, index: usize) -> String {
         match self.arguments.get(index) {
             Some(word) => String::from_utf8_lossy(word).to_ascii_uppercase(),
@@ -153,11 +161,24 @@ impl Command {
         }
     }
 
+    /// The same without a new string, since this is for every command. A word that nobody looks for may be empty.
+    fn upper<'a>(&self, index: usize, space: &'a mut [u8; LONGEST]) -> &'a str {
+        match self.arguments.get(index) {
+            Some(word) if word.len() >= SHORTEST && word.len() <= LONGEST => {
+                let upper = &mut space[..word.len()];
+                upper.copy_from_slice(word);
+                upper.make_ascii_uppercase();
+                std::str::from_utf8(upper).unwrap_or_default()
+            }
+            _ => "",
+        }
+    }
+
     pub(crate) fn effect(&self) -> Effect {
-        match self.word(0).as_str() {
+        match self.upper(0, &mut [0; LONGEST]) {
             "SUBSCRIBE" | "PSUBSCRIBE" | "SSUBSCRIBE" | "UNSUBSCRIBE" | "PUNSUBSCRIBE" | "SUNSUBSCRIBE" | "MONITOR"
             | "HELLO" | "RESET" | "QUIT" | "SYNC" | "PSYNC" | "REPLCONF" | "SHUTDOWN" => Effect::Unanswered,
-            "CLIENT" => match self.word(1).as_str() {
+            "CLIENT" => match self.upper(1, &mut [0; LONGEST]) {
                 "REPLY" => Effect::Unanswered,
                 "CACHING" | "NO-EVICT" | "NO-TOUCH" | "SETNAME" | "SETINFO" | "TRACKING" => Effect::Remembered,
                 _ => Effect::Nothing,
@@ -169,14 +190,14 @@ impl Command {
             }
             "WATCH" => Effect::Watched,
             "UNWATCH" => Effect::Unwatched,
-            "SCRIPT" if self.word(1) == "DEBUG" => Effect::Unanswered,
+            "SCRIPT" if self.upper(1, &mut [0; LONGEST]) == "DEBUG" => Effect::Unanswered,
             _ => Effect::Nothing,
         }
     }
 
     /// The server's own timeout in the command, for the commands that have one.
     pub(crate) fn wait(&self) -> Wait {
-        let (word, unit) = match self.word(0).as_str() {
+        let (word, unit) = match self.upper(0, &mut [0; LONGEST]) {
             "BLPOP" | "BRPOP" | "BRPOPLPUSH" | "BLMOVE" | "BZPOPMIN" | "BZPOPMAX" => (self.arguments.last(), 1.0),
             "BLMPOP" | "BZMPOP" => (self.arguments.get(1), 1.0),
             "BLMOVEM" => (self.arguments.get(5), 1.0),
