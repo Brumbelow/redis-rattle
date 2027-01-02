@@ -5,7 +5,7 @@
 use crate::command::{Command, Effect, Wait, cmd};
 use crate::commands::login;
 use crate::connection::{Connection, accept, as_transaction, results};
-use crate::encode::encode;
+use crate::encode::{LARGE, begin, resume};
 use crate::error::{Error, Result};
 use crate::input::Input;
 use crate::ledger::Ledger;
@@ -316,9 +316,15 @@ macro_rules! client {
             }
 
             $($async)? fn write(&mut self, commands: &[Command]) -> Result<()> {
-                let mut out = Vec::new();
+                let mut out = Vec::with_capacity(most_room(commands));
                 for command in commands {
-                    encode(&mut out, &command.arguments);
+                    let mut rest = begin(&mut out, &command.arguments);
+                    while let [large, others @ ..] = rest {
+                        $wait!(self.stream.send(&out))?;
+                        $wait!(self.stream.send(large))?;
+                        out.clear();
+                        rest = resume(&mut out, others);
+                    }
                 }
                 $wait!(self.stream.send(&out))?;
                 Ok(())
@@ -396,6 +402,20 @@ macro_rules! client {
 pub(crate) use client;
 
 client!(now);
+
+/// As many bytes as the commands can take without their large arguments.
+pub(crate) fn most_room(commands: &[Command]) -> usize {
+    // A kind, a length of up to 20 digits and two line ends.
+    let around = 25;
+    let mut size = 0;
+    for command in commands {
+        size += around;
+        for argument in &command.arguments {
+            size += around + if argument.len() < LARGE { argument.len() } else { 0 };
+        }
+    }
+    size
+}
 
 pub(crate) fn is_timeout(kind: ErrorKind) -> bool {
     kind == ErrorKind::WouldBlock || kind == ErrorKind::TimedOut

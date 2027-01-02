@@ -20,3 +20,8 @@ bulks (first ∷ rest) = bulk first ++ bulks rest
 
 abbrev pub command : List (List ℕ) → List ℕ
 command arguments = header 42 (length arguments) ++ bulks arguments
+
+-- What follows the length of a large argument, which is sent by itself: that argument, and then the others.
+abbrev pub left : List (List ℕ) → List ℕ
+left [] = []
+left (large ∷ rest) = large ++ line_end ++ bulks rest

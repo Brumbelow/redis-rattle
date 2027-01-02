@@ -17,6 +17,45 @@ pub fn encode(out: &mut Vec<u8>, arguments: &[Vec<u8>])
     }
 }
 
+/// An argument of this many bytes or more is sent from where it is. For a smaller one it is cheaper to copy it.
+pub(crate) const LARGE: usize = 64 * 1024;
+
+/// Appends a command up to the bytes of its first large argument, and gives that one and those behind it. `resume` goes
+/// on when `out` and the large one have been sent.
+#[total]
+pub(crate) fn begin<'a>(out: &mut Vec<u8>, arguments: &'a [Vec<u8>]) -> &'a [Vec<u8>]
+    ensures { out.new ++ wire.left result.now ≡ out.old ++ wire.command arguments.now }
+{
+    header(out, b'*', arguments.len());
+    advance(out, arguments)
+}
+
+/// Like `begin`, for the arguments behind a large one.
+#[total]
+pub(crate) fn resume<'a>(out: &mut Vec<u8>, arguments: &'a [Vec<u8>]) -> &'a [Vec<u8>]
+    ensures { out.new ++ wire.left result.now ≡ out.old ++ wire.line_end ++ wire.bulks arguments.now }
+{
+    out.push(b'\r');
+    out.push(b'\n');
+    advance(out, arguments)
+}
+
+#[total]
+fn advance<'a>(out: &mut Vec<u8>, arguments: &'a [Vec<u8>]) -> &'a [Vec<u8>]
+    ensures { out.new ++ wire.left result.now ≡ out.old ++ wire.bulks arguments.now }
+{
+    let mut rest = arguments;
+    while let [first, others @ ..] = rest {
+        if first.len() >= LARGE {
+            header(out, b'$', first.len());
+            return rest;
+        }
+        argument(out, first);
+        rest = others;
+    }
+    rest
+}
+
 #[total]
 fn argument(out: &mut Vec<u8>, bytes: &[u8])
     ensures { out.new ≡ out.old ++ wire.bulk bytes.now }

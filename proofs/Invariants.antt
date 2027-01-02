@@ -3,7 +3,7 @@ mod invariants ⦃this_target : ThisTarget⦄ where
 from Prim.Native.Nat use ℕ, ◌-◌, ◌≤◌
 from Rattle.alloc.crate.declarations use alloc-Global-Value, vec-Vec-Value
 from Rattle.redis.crate.given use
-    encode-encode-given, scan-impl-Scanner-scan-given, scan-line_end-given, scan-number-given
+    encode-advance-given, encode-encode-given, scan-impl-Scanner-scan-given, scan-line_end-given, scan-number-given
 from Rattle.core.specs.Numbers.Decimal use AreDigits, value_after
 from Rattle.redis.specs.Reply use OneLine, Within, most
 from Rattle.redis.specs.Wire use bulks, command
@@ -15,6 +15,12 @@ from std.Path use ◌≡◌
 abbrev pub encode-encode {𝓁} : encode-encode-given {𝓁, _}
 encode-encode = record {
   loop-rest = λ now. now.out.old ++ bulks now.rest.now ≡ now.args.out.old ++ command now.args.arguments.now;
+  loop-rest-measure = λ now. length now.rest;
+}
+
+abbrev pub encode-advance {𝓁} : encode-advance-given {𝓁, _}
+encode-advance = record {
+  loop-rest = λ now. now.out.old ++ bulks now.rest.now ≡ now.args.out.old ++ bulks now.args.arguments.now;
   loop-rest-measure = λ now. length now.rest;
 }
 

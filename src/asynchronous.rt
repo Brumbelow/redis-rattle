@@ -25,12 +25,12 @@ pub use shared_cluster::SharedCluster;
 
 use crate::cache::{Memory, cache};
 use crate::choices::{Expiry, ScanOptions, SetOptions, When};
-use crate::client::{client, is_timeout, is_unknown};
+use crate::client::{client, is_timeout, is_unknown, most_room};
 use crate::cluster::cluster;
 use crate::command::{Argument, Command, Effect, Wait, cmd};
 use crate::commands::login;
 use crate::connection::{accept, as_transaction, results};
-use crate::encode::encode;
+use crate::encode::{begin, resume};
 use crate::error::{Error, Result};
 use crate::from_value::FromValue;
 use crate::input::Input;
