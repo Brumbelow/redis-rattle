@@ -31,8 +31,8 @@ To build your own program with the library, get the release's source. This needs
 checkout of Rattle, whose `rattle` folder is `RATTLE`:
 
 ```bash
-curl -L https://github.com/Brumbelow/rattle-redis/archive/refs/tags/v0.1.0.tar.gz | tar xz
-cd rattle-redis-0.1.0
+curl -L https://github.com/Brumbelow/rattle-redis/archive/refs/tags/v0.1.1.tar.gz | tar xz
+cd rattle-redis-0.1.1
 RATTLE=../rattle/rattle ./build.sh my_program.rt
 ```
 
