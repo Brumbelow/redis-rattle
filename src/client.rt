@@ -197,7 +197,7 @@ macro_rules! client {
                 if is_longer {
                     self.stream.set_read_timeout(patience)?;
                 }
-                let mut replies = Vec::new();
+                let mut replies = Vec::with_capacity(commands.len());
                 while replies.len() < commands.len() {
                     let value = $wait!(self.read_value())?;
                     if let Value::Push(items) = value {
