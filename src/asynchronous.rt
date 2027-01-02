@@ -33,6 +33,7 @@ use crate::connection::{accept, as_transaction, results};
 use crate::encode::encode;
 use crate::error::{Error, Result};
 use crate::from_value::FromValue;
+use crate::input::Input;
 use crate::ledger::Ledger;
 use crate::monitor::{Monitored, monitor};
 use crate::options::{Address, Options, Protocol};

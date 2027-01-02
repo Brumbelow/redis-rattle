@@ -7,6 +7,7 @@ use crate::commands::login;
 use crate::connection::{Connection, accept, as_transaction, results};
 use crate::encode::encode;
 use crate::error::{Error, Result};
+use crate::input::Input;
 use crate::ledger::Ledger;
 use crate::options::{Options, Protocol};
 use crate::parse::parse;
@@ -27,8 +28,8 @@ macro_rules! client {
             stream: Stream,
             ledger: Ledger,
             scanner: Scanner,
-            /// Bytes that were read, from the start of the reply that `scanner` is in.
-            input: Vec<u8>,
+            /// It starts with the reply that `scanner` is in.
+            input: Input,
             most_bytes: usize,
             timeout: Option<Duration>,
             /// RESP2 has no pushes, and sends messages as arrays.
@@ -65,7 +66,7 @@ macro_rules! client {
                     stream: $wait!(Stream::connect(options))?,
                     ledger: Ledger::new(),
                     scanner: Scanner::new(),
-                    input: Vec::new(),
+                    input: Input::new(),
                     most_bytes: options.most_bytes,
                     timeout: options.timeout,
                     is_resp3: false,
@@ -174,7 +175,7 @@ macro_rules! client {
             /// Whether an idle connection is still up and silent. A server that has closed it leaves an end of file
             /// here.
             pub(crate) fn is_quiet(&mut self) -> bool {
-                matches!(self.stream.receive_now(&mut Vec::new()), Ok(None))
+                matches!(self.stream.receive_now(&mut self.input), Ok(None))
             }
 
             $($async)? fn exchange(&mut self, commands: &[Command]) -> Result<Vec<Value>> {
@@ -325,15 +326,17 @@ macro_rules! client {
 
             /// Reads a reply from what has arrived, if that is all of it.
             fn whole_value(&mut self) -> Result<Option<Value>> {
-                match self.scanner.scan(&self.input) {
+                match self.scanner.scan(self.input.bytes()) {
                     Scan::Whole(size) => {
-                        let value = parse(&self.input[..size])?;
-                        self.input.drain(..size);
+                        let value = parse(&self.input.bytes()[..size])?;
+                        self.input.skip(size);
                         self.scanner = Scanner::new();
                         Ok(Some(value))
                     }
                     Scan::Invalid => Err(Error::Protocol("not a Redis reply")),
-                    Scan::More if self.input.len() > self.most_bytes => Err(Error::Protocol("a reply over the limit")),
+                    Scan::More if self.input.bytes().len() > self.most_bytes => {
+                        Err(Error::Protocol("a reply over the limit"))
+                    }
                     Scan::More => Ok(None),
                 }
             }

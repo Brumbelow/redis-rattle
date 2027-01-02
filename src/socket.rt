@@ -7,10 +7,12 @@ use crate::options::{Address, Options};
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpStream, ToSocketAddrs};
 use std::os::fd::AsRawFd;
+use std::os::linux;
 use std::os::unix::net::UnixStream;
 use std::time::Duration;
 
-const READ_SIZE: usize = 16 * 1024;
+/// Linux's `MSG_DONTWAIT`.
+const DONT_WAIT: u32 = 0x40;
 
 pub(crate) enum Plain {
     Tcp(TcpStream),
@@ -51,17 +53,28 @@ impl Plain {
         either!(self, inner => inner.write(bytes))
     }
 
-    /// Adds what it reads to `input`, and says how much that was: 0 at the end.
-    pub(crate) fn receive(&mut self, input: &mut Vec<u8>) -> io::Result<usize> {
-        let mut buffer = [0; READ_SIZE];
+    /// Says how much it has read: 0 at the end.
+    pub(crate) fn receive(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         loop {
-            match either!(self, inner => inner.read(&mut buffer)) {
-                Ok(count) => {
-                    input.extend_from_slice(&buffer[..count]);
-                    return Ok(count);
-                }
+            match either!(self, inner => inner.read(buffer)) {
                 Err(error) if error.kind() == ErrorKind::Interrupted => {}
-                Err(error) => return Err(error),
+                outcome => return outcome,
+            }
+        }
+    }
+
+    /// Reads what is there already, or gives None if there is nothing yet.
+    pub(crate) fn receive_now(&mut self, buffer: &mut [u8]) -> io::Result<Option<usize>> {
+        loop {
+            let answer = linux::recvfrom_no_address(self.descriptor() as u32, buffer, DONT_WAIT, 0);
+            if answer >= 0 {
+                return Ok(Some(answer as usize));
+            }
+            let error = io::Error::from_raw_os_error(-answer as i32);
+            match error.kind() {
+                ErrorKind::Interrupted => {}
+                ErrorKind::WouldBlock => return Ok(None),
+                _ => return Err(error),
             }
         }
     }
@@ -87,15 +100,6 @@ fn reach(address: &str, timeout: Option<Duration>) -> Result<TcpStream> {
     Err(last)
 }
 
-/// None if there is nothing yet.
-pub(crate) fn if_ready(outcome: io::Result<usize>) -> io::Result<Option<usize>> {
-    match outcome {
-        Ok(count) => Ok(Some(count)),
-        Err(error) if error.kind() == ErrorKind::WouldBlock => Ok(None),
-        Err(error) => Err(error),
-    }
-}
-
 /// A socket whose caller waits for it.
 pub(crate) struct Socket {
     plain: Plain,
@@ -114,16 +118,12 @@ impl Socket {
         either!(&self.plain, inner => inner.set_read_timeout(timeout))
     }
 
-    pub(crate) fn receive(&mut self, input: &mut Vec<u8>) -> io::Result<usize> {
-        self.plain.receive(input)
+    pub(crate) fn receive(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.plain.receive(buffer)
     }
 
-    /// Reads what is there already, or gives None if there is nothing yet.
-    pub(crate) fn receive_now(&mut self, input: &mut Vec<u8>) -> io::Result<Option<usize>> {
-        self.plain.set_nonblocking(true)?;
-        let outcome = self.plain.receive(input);
-        self.plain.set_nonblocking(false)?;
-        if_ready(outcome)
+    pub(crate) fn receive_now(&mut self, buffer: &mut [u8]) -> io::Result<Option<usize>> {
+        self.plain.receive_now(buffer)
     }
 
     pub(crate) fn send(&mut self, bytes: &[u8]) -> io::Result<()> {

@@ -3,6 +3,7 @@
 #![dialect(Rust)]
 
 use crate::error::{Error, Result};
+use crate::input::Input;
 use crate::options::{Address, Options};
 use crate::socket::Socket;
 use crate::tls::{RECORD_SIZE, Session, drained, host_of, opened};
@@ -60,18 +61,20 @@ macro_rules! stream {
 
             /// Gives the session what comes from the server, or says that nothing more will come.
             $($async)? fn feed(&mut self) -> io::Result<bool> {
-                let mut bytes = Vec::new();
+                let mut bytes = vec![0; RECORD_SIZE];
                 let count = $wait!(self.socket.receive(&mut bytes))?;
                 if let Some(session) = &mut self.session {
-                    session.feed(&bytes)?;
+                    session.feed(&bytes[..count])?;
                 }
                 Ok(count > 0)
             }
 
             /// Adds what it reads to `input`, and says how much that was: 0 at the end.
-            pub(crate) $($async)? fn receive(&mut self, input: &mut Vec<u8>) -> io::Result<usize> {
+            pub(crate) $($async)? fn receive(&mut self, input: &mut Input) -> io::Result<usize> {
                 if self.session.is_none() {
-                    return $wait!(self.socket.receive(input));
+                    let count = $wait!(self.socket.receive(input.space()))?;
+                    input.add(count);
+                    return Ok(count);
                 }
                 loop {
                     if let Some(count) = opened(&mut self.session, input)? {
@@ -85,22 +88,24 @@ macro_rules! stream {
             }
 
             /// Reads what is there already, or gives None if there is nothing yet.
-            pub(crate) fn receive_now(&mut self, input: &mut Vec<u8>) -> io::Result<Option<usize>> {
+            pub(crate) fn receive_now(&mut self, input: &mut Input) -> io::Result<Option<usize>> {
                 if self.session.is_none() {
-                    return self.socket.receive_now(input);
+                    let count = self.socket.receive_now(input.space())?;
+                    input.add(count.unwrap_or(0));
+                    return Ok(count);
                 }
                 loop {
                     if let Some(count) = opened(&mut self.session, input)? {
                         return Ok(Some(count));
                     }
-                    let mut bytes = Vec::new();
-                    match self.socket.receive_now(&mut bytes)? {
+                    let mut bytes = [0; RECORD_SIZE];
+                    let count = match self.socket.receive_now(&mut bytes)? {
                         None => return Ok(None),
                         Some(0) => return Err(ErrorKind::UnexpectedEof.into()),
-                        Some(_) => {}
-                    }
+                        Some(count) => count,
+                    };
                     if let Some(session) = &mut self.session {
-                        session.feed(&bytes)?;
+                        session.feed(&bytes[..count])?;
                     }
                 }
             }

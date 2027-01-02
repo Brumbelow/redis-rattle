@@ -7,7 +7,7 @@ use crate::asynchronous::reactor::{Ready, Source};
 use crate::asynchronous::run::elsewhere;
 use crate::error::Result;
 use crate::options::Options;
-use crate::socket::{Plain, if_ready};
+use crate::socket::Plain;
 use std::io::{self, ErrorKind};
 use std::time::Duration;
 
@@ -34,18 +34,17 @@ impl Socket {
         Ok(())
     }
 
-    pub(crate) async fn receive(&mut self, input: &mut Vec<u8>) -> io::Result<usize> {
+    pub(crate) async fn receive(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         loop {
-            if let Some(count) = self.receive_now(input)? {
+            if let Some(count) = self.receive_now(buffer)? {
                 return Ok(count);
             }
             self.source.ready(READABLE, self.read_timeout).await?;
         }
     }
 
-    /// Reads what is there already, or gives None if there is nothing yet.
-    pub(crate) fn receive_now(&mut self, input: &mut Vec<u8>) -> io::Result<Option<usize>> {
-        if_ready(self.plain.receive(input))
+    pub(crate) fn receive_now(&mut self, buffer: &mut [u8]) -> io::Result<Option<usize>> {
+        self.plain.receive_now(buffer)
     }
 
     pub(crate) async fn send(&mut self, bytes: &[u8]) -> io::Result<()> {

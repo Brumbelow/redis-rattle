@@ -3,6 +3,7 @@
 #![dialect(Rust)]
 
 use crate::error::Result;
+use crate::input::Input;
 use std::fmt;
 use std::io;
 
@@ -46,15 +47,12 @@ pub(crate) fn drained(session: &mut Box<dyn Session>) -> Vec<u8> {
 }
 
 /// Adds what the session has decrypted to `input`, and says how much that was, as `Session::read` does.
-pub(crate) fn opened(session: &mut Option<Box<dyn Session>>, input: &mut Vec<u8>) -> io::Result<Option<usize>> {
-    let mut buffer = [0; RECORD_SIZE];
+pub(crate) fn opened(session: &mut Option<Box<dyn Session>>, input: &mut Input) -> io::Result<Option<usize>> {
     let count = match session {
-        Some(session) => session.read(&mut buffer)?,
+        Some(session) => session.read(input.space())?,
         None => None,
     };
-    if let Some(count) = count {
-        input.extend_from_slice(&buffer[..count]);
-    }
+    input.add(count.unwrap_or(0));
     Ok(count)
 }
 

@@ -19,6 +19,7 @@ mod encode;
 mod error;
 mod found;
 mod from_value;
+mod input;
 mod ledger;
 mod module_choices;
 mod module_commands;

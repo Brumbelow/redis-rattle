@@ -1,0 +1,55 @@
+//! What a connection has received and nobody has used yet.
+
+#![dialect(Rust)]
+
+/// The least space for a read.
+const LEAST: usize = 16 * 1024;
+
+/// Bytes are read straight into it, and those that were used make no others move until the space is needed.
+pub(crate) struct Input {
+    space: Vec<u8>,
+    /// The bytes are those from `start` to `end`, and behind them is space for more.
+    start: usize,
+    end: usize,
+}
+
+impl Input {
+    pub(crate) fn new() -> Input {
+        Input { space: Vec::new(), start: 0, end: 0 }
+    }
+
+    pub(crate) fn bytes(&self) -> &[u8] {
+        &self.space[self.start..self.end]
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.start == self.end
+    }
+
+    /// Takes the first bytes away.
+    pub(crate) fn skip(&mut self, count: usize) {
+        self.start += count;
+        if self.is_empty() {
+            self.start = 0;
+            self.end = 0;
+        }
+    }
+
+    /// Where the next bytes can be written. `add` then says how many were.
+    pub(crate) fn space(&mut self) -> &mut [u8] {
+        if self.space.len() - self.end < LEAST {
+            self.space.copy_within(self.start..self.end, 0);
+            self.end -= self.start;
+            self.start = 0;
+        }
+        if self.space.len() - self.end < LEAST {
+            let size = (2 * self.space.len()).max(2 * LEAST);
+            self.space.resize(size, 0);
+        }
+        &mut self.space[self.end..]
+    }
+
+    pub(crate) fn add(&mut self, count: usize) {
+        self.end += count;
+    }
+}
