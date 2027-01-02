@@ -452,7 +452,7 @@ fn server<C: Connection>(c: &mut C, at: Version) {
     c.client_no_touch(false).unwrap();
     c.client_setinfo("lib-ver", "1.2").unwrap();
     let me = c.client_info().unwrap();
-    assert_eq!((me.get("lib-name"), me.get("lib-ver")), (Some("redis-rattle"), Some("1.2")));
+    assert_eq!((me.get("lib-name"), me.get("lib-ver")), (Some("rattle-redis"), Some("1.2")));
     if at >= (7, 4) {
         assert_eq!(c.client_kill(KillOptions { older_than: Some(100_000), ..Default::default() }).unwrap(), 0);
     }

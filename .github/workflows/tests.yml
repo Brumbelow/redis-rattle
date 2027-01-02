@@ -17,7 +17,7 @@ concurrency:
 
 env:
   # Bootstrapping Rattle takes hours, so this has its compiler and standard library already built.
-  RATTLE_BUILD: https://github.com/Brumbelow/redis-rattle/releases/download/rattle-3237c14/rattle-3237c14.tar.xz
+  RATTLE_BUILD: https://github.com/Brumbelow/rattle-redis/releases/download/rattle-3237c14/rattle-3237c14.tar.xz
   RATTLE_SHA256: f053b2baa75150636b52f8fd721e3ed34abefe87358b5a757e657f63b0a092c8
 
 jobs:

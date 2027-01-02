@@ -2,7 +2,7 @@
 
 Commands per second. Higher is better, and the best of each row is bold.
 
-| | redis-rattle | redis-rs | go-redis | Jedis | redis-py |
+| | rattle-redis | redis-rs | go-redis | Jedis | redis-py |
 |---|--:|--:|--:|--:|--:|
 | One caller | **34,500** | 33,900 | 27,600 | 32,800 | 19,300 |
 | Pipelines of 100 commands | 1,269,000 | 1,080,000 | 979,000 | **1,338,000** | 236,000 |
@@ -20,7 +20,7 @@ Commands per second. Higher is better, and the best of each row is bold.
 
 | Client | Version | Settings |
 |---|---|---|
-| redis-rattle | Commit `2d93b29` | Built with `--unproved` |
+| rattle-redis | Commit `2d93b29` | Built with `--unproved` |
 | redis-rs | 1.8.6, Rust 1.100.1 | Pool: r2d2, without its `PING` before each use. Shared: Tokio on one thread. |
 | go-redis | 9.24.1, Go 1.26.10 | Shared: automatic pipelining |
 | Jedis | 8.1.0, Java 21 | |

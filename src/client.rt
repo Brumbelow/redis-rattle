@@ -103,7 +103,7 @@ macro_rules! client {
                 }
                 let needed = opening.len();
                 // It only names the library in CLIENT LIST. Redis 7.0 and older refuse it.
-                opening.push(cmd("CLIENT").arg("SETINFO").arg("LIB-NAME").arg("redis-rattle"));
+                opening.push(cmd("CLIENT").arg("SETINFO").arg("LIB-NAME").arg("rattle-redis"));
                 for reply in $wait!(self.exchange(&opening))?.into_iter().take(needed) {
                     accept(reply)?;
                 }

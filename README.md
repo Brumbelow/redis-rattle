@@ -1,6 +1,6 @@
-# redis-rattle
+# rattle-redis
 
-[![Tests](https://github.com/Brumbelow/redis-rattle/actions/workflows/tests.yml/badge.svg)](https://github.com/Brumbelow/redis-rattle/actions/workflows/tests.yml)
+[![Tests](https://github.com/Brumbelow/rattle-redis/actions/workflows/tests.yml/badge.svg)](https://github.com/Brumbelow/rattle-redis/actions/workflows/tests.yml)
 
 A Redis® client for [Rattle](https://github.com/anthropics/rattle). Experimental.
 
@@ -18,11 +18,11 @@ docker run -p 6379:6379 -it redis:latest
 ```
 
 To see the client at work, run `tour` from the
-[latest release](https://github.com/Brumbelow/redis-rattle/releases/latest). It is
+[latest release](https://github.com/Brumbelow/rattle-redis/releases/latest). It is
 [examples/tour.rt](examples/tour.rt), proved and built for x86-64 Linux, and doesn't need Rattle:
 
 ```bash
-curl -LO https://github.com/Brumbelow/redis-rattle/releases/latest/download/tour
+curl -LO https://github.com/Brumbelow/rattle-redis/releases/latest/download/tour
 chmod +x tour
 ./tour
 ```
@@ -31,8 +31,8 @@ To build your own program with the library, get the release's source. This needs
 checkout of Rattle, whose `rattle` folder is `RATTLE`:
 
 ```bash
-curl -L https://github.com/Brumbelow/redis-rattle/archive/refs/tags/v0.1.0.tar.gz | tar xz
-cd redis-rattle-0.1.0
+curl -L https://github.com/Brumbelow/rattle-redis/archive/refs/tags/v0.1.0.tar.gz | tar xz
+cd rattle-redis-0.1.0
 RATTLE=../rattle/rattle ./build.sh my_program.rt
 ```
 
