@@ -12,11 +12,15 @@ const MOST_EVENTS: usize = 64;
 const CLOSE_ON_EXEC: u32 = 0o2000000;
 const NONBLOCKING: u32 = 0o4000;
 const ADD: u32 = 1;
-const CHANGE: u32 = 3;
 
 pub(crate) const READABLE: u32 = 1;
 pub(crate) const WRITABLE: u32 = 4;
-const ONCE: u32 = 1 << 30;
+/// The socket has failed, or both sides have hung up.
+pub(crate) const OVER: u32 = 0x18;
+/// The server has hung up.
+pub(crate) const ENDED: u32 = 0x2000;
+/// Each change is reported once.
+const CHANGES: u32 = 1 << 31;
 
 /// The bell's own number.
 const BELL: u64 = 0;
@@ -36,14 +40,10 @@ impl Epoll {
         Ok(Epoll { descriptor, bell })
     }
 
-    /// Reports once when the socket is ready for `what`, or has failed. `number` is what `wait` calls it.
-    pub(crate) fn watch(&self, socket: u32, what: u32, number: u64, is_known: bool) -> io::Result<()> {
-        let event = event(what | ONCE, number);
-        checked(if is_known {
-            linux::epoll_ctl_mod(self.descriptor, CHANGE, socket, Some(&event))
-        } else {
-            linux::epoll_ctl_add(self.descriptor, ADD, socket, Some(&event))
-        })?;
+    /// Reports whenever the socket becomes ready, until it is closed. `number` is what `wait` calls it.
+    pub(crate) fn watch(&self, socket: u32, number: u64) -> io::Result<()> {
+        let event = event(READABLE | WRITABLE | ENDED | CHANGES, number);
+        checked(linux::epoll_ctl_add(self.descriptor, ADD, socket, Some(&event)))?;
         Ok(())
     }
 
@@ -52,8 +52,9 @@ impl Epoll {
         linux::write(self.bell, &1u64.to_ne_bytes());
     }
 
-    /// Waits until a socket is ready, the bell rings or the time is over, and gives the numbers of the ready ones.
-    pub(crate) fn wait(&self, time: Option<Duration>) -> Vec<u64> {
+    /// Waits until a socket is ready, the bell rings or the time is over. It gives the numbers of the ready ones, and
+    /// what they are ready for.
+    pub(crate) fn wait(&self, time: Option<Duration>) -> Vec<(u64, u32)> {
         // Rounded up, so that it isn't over too early.
         let time = match time {
             Some(time) => time.as_nanos().div_ceil(1_000_000).min(i32::MAX as u128) as u32,
@@ -61,18 +62,19 @@ impl Epoll {
         };
         let mut events = [0; EVENT_SIZE * MOST_EVENTS];
         let count = linux::epoll_wait(self.descriptor, &mut events, MOST_EVENTS as u32, time).max(0) as usize;
-        let mut numbers = Vec::new();
+        let mut ready = Vec::new();
         for event in events.chunks_exact(EVENT_SIZE).take(count) {
-            let mut number = [0; 8];
+            let (mut what, mut number) = ([0; 4], [0; 8]);
+            what.copy_from_slice(&event[..4]);
             number.copy_from_slice(&event[4..]);
             match u64::from_ne_bytes(number) {
                 BELL => {
                     linux::read(self.bell, &mut [0; 8]);
                 }
-                number => numbers.push(number),
+                number => ready.push((number, u32::from_ne_bytes(what))),
             }
         }
-        numbers
+        ready
     }
 }
 

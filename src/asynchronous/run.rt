@@ -4,6 +4,7 @@
 
 use crate::asynchronous::reactor::Limit;
 use crate::pool::locked;
+use std::collections::BTreeSet;
 use std::future::Future;
 use std::io;
 use std::pin::{Pin, pin};
@@ -20,8 +21,10 @@ struct Alarm {
 
 impl Wake for Alarm {
     fn wake(self: Arc<Self>) {
-        *locked(&self.is_rung) = true;
-        self.rung.notify_one();
+        let was_rung = std::mem::replace(&mut *locked(&self.is_rung), true);
+        if !was_rung {
+            self.rung.notify_one();
+        }
     }
 }
 
@@ -96,22 +99,23 @@ pub async fn timeout<F: Future>(time: Duration, future: F) -> Option<F::Output> 
     Timeout { future: Box::pin(future), sleep: Sleep { limit: Limit::new(Some(time)) } }.await
 }
 
-/// Tells which of several futures was woken.
+/// Tells which of several futures were woken.
 struct Child {
-    state: Mutex<ChildState>,
+    place: usize,
+    woken: Arc<Mutex<Woken>>,
 }
 
-struct ChildState {
-    is_woken: bool,
+struct Woken {
+    places: BTreeSet<usize>,
     parent: Option<Waker>,
 }
 
 impl Wake for Child {
     fn wake(self: Arc<Self>) {
         let parent = {
-            let mut state = locked(&self.state);
-            state.is_woken = true;
-            state.parent.take()
+            let mut woken = locked(&self.woken);
+            woken.places.insert(self.place);
+            woken.parent.take()
         };
         if let Some(parent) = parent {
             parent.wake();
@@ -122,12 +126,15 @@ impl Wake for Child {
 struct Part<F: Future> {
     /// None once it is done.
     future: Option<Pin<Box<F>>>,
-    child: Arc<Child>,
+    waker: Waker,
     output: Option<F::Output>,
 }
 
 struct JoinAll<F: Future> {
     parts: Vec<Part<F>>,
+    /// How many aren't done.
+    left: usize,
+    woken: Arc<Mutex<Woken>>,
 }
 
 impl<F: Future> Unpin for JoinAll<F> {}
@@ -136,11 +143,16 @@ impl<F: Future> Future for JoinAll<F> {
     type Output = Vec<F::Output>;
 
     fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Vec<F::Output>> {
-        let mut is_done = true;
-        for part in self.parts.iter_mut() {
-            is_done &= part.step(context);
+        let (places, _before) = {
+            let mut woken = locked(&self.woken);
+            (std::mem::take(&mut woken.places), woken.parent.replace(context.waker().clone()))
+        };
+        for place in places {
+            if self.parts[place].step() {
+                self.left -= 1;
+            }
         }
-        if !is_done {
+        if self.left > 0 {
             return Poll::Pending;
         }
         Poll::Ready(self.parts.iter_mut().filter_map(|part| part.output.take()).collect())
@@ -148,38 +160,34 @@ impl<F: Future> Future for JoinAll<F> {
 }
 
 impl<F: Future> Part<F> {
-    /// Goes on with the future if it was woken, and says whether it is done.
-    fn step(&mut self, context: &mut Context<'_>) -> bool {
+    /// Goes on with the future, and says whether that has ended it.
+    fn step(&mut self) -> bool {
         let future = match &mut self.future {
             Some(future) => future,
-            None => return true,
+            None => return false,
         };
-        let is_woken = {
-            let mut state = locked(&self.child.state);
-            state.parent = Some(context.waker().clone());
-            std::mem::take(&mut state.is_woken)
-        };
-        if is_woken {
-            let waker = Waker::from(Arc::clone(&self.child));
-            if let Poll::Ready(output) = future.as_mut().poll(&mut Context::from_waker(&waker)) {
+        match future.as_mut().poll(&mut Context::from_waker(&self.waker)) {
+            Poll::Ready(output) => {
                 self.output = Some(output);
                 self.future = None;
-                return true;
+                true
             }
+            Poll::Pending => false,
         }
-        false
     }
 }
 
 /// Runs the futures at the same time, and gives their outputs in the same order. Futures of different types can go
 /// together as `Pin<Box<dyn Future<Output = T>>>`.
 pub async fn join_all<F: Future>(futures: Vec<F>) -> Vec<F::Output> {
+    let left = futures.len();
+    let woken = Arc::new(Mutex::new(Woken { places: (0..left).collect(), parent: None }));
     let mut parts = Vec::new();
-    for future in futures {
-        let state = Mutex::new(ChildState { is_woken: true, parent: None });
-        parts.push(Part { future: Some(Box::pin(future)), child: Arc::new(Child { state }), output: None });
+    for (place, future) in futures.into_iter().enumerate() {
+        let waker = Waker::from(Arc::new(Child { place, woken: Arc::clone(&woken) }));
+        parts.push(Part { future: Some(Box::pin(future)), waker, output: None });
     }
-    JoinAll { parts }.await
+    JoinAll { parts, left, woken }.await
 }
 
 struct Handoff<T> {

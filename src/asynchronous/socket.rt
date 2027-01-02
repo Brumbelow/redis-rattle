@@ -36,20 +36,26 @@ impl Socket {
 
     pub(crate) async fn receive(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         loop {
+            self.source.ready(READABLE, self.read_timeout).await?;
             if let Some(count) = self.receive_now(buffer)? {
                 return Ok(count);
             }
-            self.source.ready(READABLE, self.read_timeout).await?;
         }
     }
 
     pub(crate) fn receive_now(&mut self, buffer: &mut [u8]) -> io::Result<Option<usize>> {
-        self.plain.receive_now(buffer)
+        self.source.tries(READABLE);
+        let count = self.plain.receive_now(buffer)?;
+        if count == Some(buffer.len()) {
+            self.source.has_more(READABLE);
+        }
+        Ok(count)
     }
 
     pub(crate) async fn send(&mut self, bytes: &[u8]) -> io::Result<()> {
         let mut sent = 0;
         while sent < bytes.len() {
+            self.source.tries(WRITABLE);
             match self.plain.write(&bytes[sent..]) {
                 Ok(0) => return Err(ErrorKind::WriteZero.into()),
                 Ok(count) => sent += count,
@@ -66,6 +72,7 @@ impl Socket {
     /// Sends what goes out at once, and says how much that was.
     pub(crate) fn send_now(&mut self, bytes: &[u8]) -> io::Result<usize> {
         loop {
+            self.source.tries(WRITABLE);
             match self.plain.write(bytes) {
                 Ok(0) if !bytes.is_empty() => return Err(ErrorKind::WriteZero.into()),
                 Err(error) if error.kind() == ErrorKind::Interrupted => {}

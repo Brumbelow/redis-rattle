@@ -2,7 +2,7 @@
 
 #![dialect(Rust)]
 
-use crate::asynchronous::epoll::Epoll;
+use crate::asynchronous::epoll::{ENDED, Epoll, OVER, READABLE, WRITABLE};
 use crate::pool::locked;
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -22,13 +22,19 @@ pub(crate) struct Reactor {
 struct Waiting {
     /// The last number that was given out. No number comes twice, so a late event can't reach another socket.
     last: u64,
-    sockets: BTreeMap<u64, Waker>,
-    times: BTreeMap<(Instant, u64), Waker>,
+    sockets: BTreeMap<u64, Arc<Mutex<Watched>>>,
+    times: BTreeMap<(Instant, u64), Timer>,
     /// The jobs that were woken.
     jobs: BTreeMap<u64, Arc<Job>>,
     /// The thread waits, and won't look again by itself before `next_look`. If that is None, it waits for ever.
     is_asleep: bool,
     next_look: Option<Instant>,
+}
+
+enum Timer {
+    Wakes(Waker),
+    /// It wakes whoever waits for the socket, if that wait is over by then.
+    Looks(Arc<Mutex<Watched>>),
 }
 
 static REACTOR: OnceLock<std::result::Result<Arc<Reactor>, ErrorKind>> = OnceLock::new();
@@ -82,16 +88,40 @@ impl Reactor {
         }
     }
 
-    fn take_ready(&self, ready: Vec<u64>) -> Vec<Waker> {
-        let mut waiting = locked(&self.waiting);
-        waiting.is_asleep = false;
-        let mut wakers: Vec<Waker> = ready.iter().filter_map(|number| waiting.sockets.remove(number)).collect();
+    fn take_ready(&self, ready: Vec<(u64, u32)>) -> Vec<Waker> {
         let now = Instant::now();
-        while let Some(first) = waiting.times.first_entry() {
-            if first.key().0 > now {
-                break;
+        let mut sockets = Vec::new();
+        let mut timers = Vec::new();
+        {
+            let mut waiting = locked(&self.waiting);
+            waiting.is_asleep = false;
+            for (number, what) in ready {
+                if let Some(watched) = waiting.sockets.get(&number) {
+                    sockets.push((Arc::clone(watched), what));
+                }
             }
-            wakers.push(first.remove());
+            while let Some(first) = waiting.times.first_entry() {
+                if first.key().0 > now {
+                    break;
+                }
+                timers.push(first.remove_entry());
+            }
+        }
+        let mut wakers = Vec::new();
+        for (watched, what) in sockets {
+            wakers.extend(locked(&watched).change(what));
+        }
+        for ((time, number), timer) in timers {
+            match timer {
+                Timer::Wakes(waker) => wakers.push(waker),
+                Timer::Looks(watched) => {
+                    let (waker, next) = locked(&watched).look(time, now);
+                    wakers.extend(waker);
+                    if let Some(next) = next {
+                        locked(&self.waiting).times.insert((next, number), Timer::Looks(watched));
+                    }
+                }
+            }
         }
         wakers
     }
@@ -102,10 +132,10 @@ impl Reactor {
         waiting.last
     }
 
-    fn wake_at(&self, until: Instant, number: u64, waker: &Waker) {
+    fn set(&self, until: Instant, number: u64, timer: Timer) {
         let (_before, is_sooner) = {
             let mut waiting = locked(&self.waiting);
-            let before = waiting.times.insert((until, number), waker.clone());
+            let before = waiting.times.insert((until, number), timer);
             (before, waiting.is_asleep && waiting.next_look.is_none_or(|next| until < next))
         };
         if is_sooner {
@@ -114,7 +144,7 @@ impl Reactor {
     }
 
     fn forget_time(&self, until: Instant, number: u64) {
-        let _waker = locked(&self.waiting).times.remove(&(until, number));
+        let _timer = locked(&self.waiting).times.remove(&(until, number));
     }
 }
 
@@ -181,7 +211,7 @@ impl Limit {
             }
             let reactor = reactor()?;
             let number = *number.get_or_insert_with(|| reactor.number());
-            reactor.wake_at(*until, number, context.waker());
+            reactor.set(*until, number, Timer::Wakes(context.waker().clone()));
         }
         Ok(false)
     }
@@ -195,29 +225,98 @@ impl Drop for Limit {
     }
 }
 
-/// A socket that the reactor can watch.
+/// What the reactor knows of a socket.
+struct Watched {
+    /// What it became ready for since that was last tried.
+    ready: u32,
+    /// What it will always be ready for, since the connection is over.
+    over: u32,
+    /// Who waits, and until when.
+    waker: Option<Waker>,
+    until: Option<Instant>,
+    /// When the reactor looks at `until`. Most waits are short, so this is for many of them together.
+    next_look: Option<Instant>,
+}
+
+impl Watched {
+    fn is_ready(&self, what: u32) -> bool {
+        (self.ready | self.over) & what != 0
+    }
+
+    fn change(&mut self, what: u32) -> Option<Waker> {
+        self.ready |= what & (READABLE | WRITABLE);
+        if what & OVER != 0 {
+            self.over = READABLE | WRITABLE;
+        } else if what & ENDED != 0 {
+            self.over |= READABLE;
+        }
+        self.waker.take()
+    }
+
+    /// Gives the waker if the wait is over, and when to look again if it isn't.
+    fn look(&mut self, time: Instant, now: Instant) -> (Option<Waker>, Option<Instant>) {
+        if self.next_look != Some(time) {
+            return (None, None);
+        }
+        self.next_look = self.until.filter(|until| *until > now);
+        match (self.until, self.next_look) {
+            (Some(_), None) => (self.waker.take(), None),
+            (_, next) => (None, next),
+        }
+    }
+}
+
+/// A socket that the reactor watches.
 pub(crate) struct Source {
-    descriptor: u32,
     number: u64,
-    is_known: bool,
+    watched: Arc<Mutex<Watched>>,
 }
 
 impl Source {
     pub(crate) fn new(descriptor: i32) -> io::Result<Source> {
-        Ok(Source { descriptor: descriptor as u32, number: reactor()?.number(), is_known: false })
+        let reactor = reactor()?;
+        let watched = Watched { ready: 0, over: 0, waker: None, until: None, next_look: None };
+        let source = Source { number: reactor.number(), watched: Arc::new(Mutex::new(watched)) };
+        locked(&reactor.waiting).sockets.insert(source.number, Arc::clone(&source.watched));
+        reactor.epoll.watch(descriptor as u32, source.number)?;
+        Ok(source)
+    }
+
+    /// To be called before each try, as a change is only told once. Then nothing that comes after it is missed.
+    pub(crate) fn tries(&self, what: u32) {
+        locked(&self.watched).ready &= !what;
+    }
+
+    /// Says that another try may succeed.
+    pub(crate) fn has_more(&self, what: u32) {
+        locked(&self.watched).ready |= what;
     }
 
     /// Waits until the socket may be ready, or fails with `TimedOut`.
     pub(crate) fn ready(&mut self, what: u32, time: Option<Duration>) -> Ready<'_> {
-        Ready { source: self, what, limit: Limit::new(time), is_watched: false }
+        Ready { source: self, what, time, until: None, is_waiting: false }
+    }
+}
+
+impl Drop for Source {
+    fn drop(&mut self) {
+        if let Ok(reactor) = reactor() {
+            let _watched = locked(&reactor.waiting).sockets.remove(&self.number);
+            let next_look = locked(&self.watched).next_look;
+            if let Some(time) = next_look {
+                reactor.forget_time(time, self.number);
+            }
+        }
     }
 }
 
 pub(crate) struct Ready<'a> {
     source: &'a mut Source,
     what: u32,
-    limit: Limit,
-    is_watched: bool,
+    time: Option<Duration>,
+    /// Counted from the first time that it had to wait.
+    until: Option<Instant>,
+    is_waiting: bool,
 }
 
 impl Future for Ready<'_> {
@@ -234,29 +333,48 @@ impl Future for Ready<'_> {
 
 impl Ready<'_> {
     fn step(&mut self, context: &Context<'_>) -> io::Result<bool> {
-        let reactor = reactor()?;
-        let number = self.source.number;
-        let _before = {
-            let mut waiting = locked(&reactor.waiting);
-            // The reactor takes the waker out when the socket is ready.
-            if self.is_watched && !waiting.sockets.contains_key(&number) {
+        let (_before, earlier) = {
+            let mut watched = locked(&self.source.watched);
+            if watched.is_ready(self.what) {
                 return Ok(true);
             }
-            waiting.sockets.insert(number, context.waker().clone())
+            if !self.is_waiting {
+                self.is_waiting = true;
+                // A time that is too far away to count to is no limit.
+                self.until = self.time.and_then(|time| Instant::now().checked_add(time));
+            } else if self.until.is_some_and(|until| Instant::now() >= until) {
+                return Err(ErrorKind::TimedOut.into());
+            }
+            watched.until = self.until;
+            let before = watched.waker.replace(context.waker().clone());
+            match (self.until, watched.next_look) {
+                (None, _) => (before, None),
+                (Some(until), Some(next)) if next <= until => (before, None),
+                (Some(until), next) => {
+                    watched.next_look = Some(until);
+                    (before, Some((until, next)))
+                }
+            }
         };
-        if !self.is_watched {
-            self.is_watched = true;
-            reactor.epoll.watch(self.source.descriptor, self.what, number, self.source.is_known)?;
-            self.source.is_known = true;
+        if let Some((until, later)) = earlier {
+            let reactor = reactor()?;
+            if let Some(later) = later {
+                reactor.forget_time(later, self.source.number);
+            }
+            reactor.set(until, self.source.number, Timer::Looks(Arc::clone(&self.source.watched)));
         }
-        if self.limit.is_over(context)? { Err(ErrorKind::TimedOut.into()) } else { Ok(false) }
+        Ok(false)
     }
 }
 
 impl Drop for Ready<'_> {
     fn drop(&mut self) {
-        if let (true, Ok(reactor)) = (self.is_watched, reactor()) {
-            let _waker = locked(&reactor.waiting).sockets.remove(&self.source.number);
+        if self.is_waiting {
+            let _waker = {
+                let mut watched = locked(&self.source.watched);
+                watched.until = None;
+                watched.waker.take()
+            };
         }
     }
 }

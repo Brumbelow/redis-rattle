@@ -197,6 +197,30 @@ async fn late(options: &Options) {
     assert!(!c.is_open());
     let mut patient = Client::connect(&Options { timeout: None, ..options.clone() }).await.unwrap();
     patient.debug(&["SLEEP", "0.1"]).await.unwrap();
+
+    // A short wait ends on time after a long one that was over early, and after many that took no time.
+    let mut c = Client::connect(&Options { timeout: Some(SECOND * 2 / 5), ..options.clone() }).await.unwrap();
+    let mut other = Client::connect(options).await.unwrap();
+    let waits: Task = Box::pin(async {
+        assert!(c.blpop::<String, String, _>(&["late"], 9.0).await.unwrap().is_some());
+    });
+    let pushes: Task = Box::pin(async {
+        sleep(SECOND / 20).await;
+        other.rpush("late", &["now"]).await.unwrap();
+    });
+    join_all(vec![waits, pushes]).await;
+    for quick in [Duration::ZERO, SECOND * 3 / 5] {
+        let start = Instant::now();
+        while start.elapsed() < quick {
+            c.ping().await.unwrap();
+        }
+        let start = Instant::now();
+        let slept = c.debug(&["SLEEP", "1"]).await;
+        assert!(matches!(slept, Err(Error::Io(error)) if error.kind() == ErrorKind::TimedOut));
+        assert!(start.elapsed() >= SECOND * 2 / 5 && start.elapsed() < SECOND * 4 / 5);
+        other.ping().await.unwrap();
+        c = Client::connect(&Options { timeout: Some(SECOND * 2 / 5), ..options.clone() }).await.unwrap();
+    }
 }
 
 async fn pools(options: &Options) {
