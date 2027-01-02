@@ -65,6 +65,7 @@ fn main() {
 fn groups<C: Connection>(c: &mut C, options: &Options, other: &Options) {
     c.flushall(Flush::Now).unwrap();
     strings(c);
+    sizes(c);
     bits(c);
     keys(c, other);
     hashes(c);
@@ -174,6 +175,28 @@ fn strings<C: Connection>(c: &mut C) {
     assert_eq!(found["len"], Value::Integer(6));
     let matches: Vec<((i64, i64), (i64, i64), i64)> = FromValue::from_value(found["matches"].clone()).unwrap();
     assert_eq!(matches, vec![((4, 7), (5, 8), 4)]);
+}
+
+/// Large arguments are sent by themselves, so they come first, last, in a row and between small ones here.
+fn sizes<C: Connection>(c: &mut C) {
+    let bytes = |size: usize| (0..size).map(|i: usize| (i * 7 + i / 251 + size) as u8).collect::<Vec<u8>>();
+    for sizes in [[65_535, 65_536, 65_537], [300_000, 0, 1], [1, 300_000, 2], [200_000, 100_000, 3_000_000]] {
+        let values = sizes.map(bytes);
+        let mut many = pipe();
+        many.rpush("sizes", &values).strlen("none").set(&values[1], &values[0]);
+        many.lrange("sizes", 0, -1).get(&values[1]).del(&["sizes"]).del(&[&values[1]]);
+        let replies = many.execute(c).unwrap();
+        assert!(replies[3] == Value::Array(values.iter().cloned().map(Value::Bytes).collect()), "{sizes:?}");
+        assert!(replies[4] == Value::Bytes(values[0].clone()), "{sizes:?}");
+        assert_eq!([&replies[0], &replies[1], &replies[5], &replies[6]], [3, 0, 1, 1].map(Value::Integer).each_ref());
+    }
+    // Replies of every size, one behind the other, which end anywhere in what was read.
+    let mut many = pipe();
+    for size in (0..40_000).step_by(97) {
+        many.echo::<&[u8]>(&bytes(size));
+    }
+    let replies = many.execute(c).unwrap();
+    assert!(replies.iter().enumerate().all(|(i, reply)| *reply == Value::Bytes(bytes(i * 97))));
 }
 
 fn bits<C: Connection>(c: &mut C) {
