@@ -52,9 +52,9 @@ impl Epoll {
         linux::write(self.bell, &1u64.to_ne_bytes());
     }
 
-    /// Waits until a socket is ready, the bell rings or the time is over. It gives the numbers of the ready ones, and
-    /// what they are ready for.
-    pub(crate) fn wait(&self, time: Option<Duration>) -> Vec<(u64, u32)> {
+    /// Waits until a socket is ready or the bell rings, or gives None if the time is over first. It gives the numbers
+    /// of the sockets, and what they are ready for.
+    pub(crate) fn wait(&self, time: Option<Duration>) -> Option<Vec<(u64, u32)>> {
         // Rounded up, so that it isn't over too early.
         let time = match time {
             Some(time) => time.as_nanos().div_ceil(1_000_000).min(i32::MAX as u128) as u32,
@@ -62,6 +62,9 @@ impl Epoll {
         };
         let mut events = [0; EVENT_SIZE * MOST_EVENTS];
         let count = linux::epoll_wait(self.descriptor, &mut events, MOST_EVENTS as u32, time).max(0) as usize;
+        if count == 0 {
+            return None;
+        }
         let mut ready = Vec::new();
         for event in events.chunks_exact(EVENT_SIZE).take(count) {
             let (mut what, mut number) = ([0; 4], [0; 8]);
@@ -74,7 +77,7 @@ impl Epoll {
                 number => ready.push((number, u32::from_ne_bytes(what))),
             }
         }
-        ready
+        Some(ready)
     }
 }
 

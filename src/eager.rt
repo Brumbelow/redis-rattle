@@ -1,0 +1,55 @@
+//! Looking again for a moment before a thread goes to sleep.
+
+#![dialect(Rust)]
+
+use std::sync::OnceLock;
+use std::thread;
+use std::time::{Duration, Instant};
+
+/// To sleep and be woken takes longer than a fast server needs for its reply, and waking costs the server time too.
+const MOMENT: Duration = Duration::from_micros(50);
+
+/// After how many sleeps to try again, at most, as a power of two.
+const MOST_MISSES: u32 = 10;
+
+/// Each time that it was in vain it lets more sleeps go by, so that it costs next to nothing where replies take longer.
+#[derive(Clone, Copy)]
+pub(crate) struct Eager {
+    misses: u32,
+    skips: u32,
+}
+
+/// With one core, looking again keeps a server on the same machine from working.
+fn has_cores() -> bool {
+    static HAS_CORES: OnceLock<bool> = OnceLock::new();
+    *HAS_CORES.get_or_init(|| thread::available_parallelism().is_ok_and(|count| count.get() > 1))
+}
+
+impl Eager {
+    pub(crate) const fn new() -> Eager {
+        Eager { misses: 0, skips: 0 }
+    }
+
+    /// What `look` finds within a moment, if anything.
+    pub(crate) fn find<T, F: FnMut() -> Option<T>>(&mut self, mut look: F) -> Option<T> {
+        if self.skips > 0 {
+            self.skips -= 1;
+            return None;
+        }
+        if !has_cores() {
+            return None;
+        }
+        let start = Instant::now();
+        loop {
+            if let Some(found) = look() {
+                self.misses = 0;
+                return Some(found);
+            }
+            if start.elapsed() >= MOMENT {
+                self.misses = (self.misses + 1).min(MOST_MISSES);
+                self.skips = 1 << self.misses;
+                return None;
+            }
+        }
+    }
+}

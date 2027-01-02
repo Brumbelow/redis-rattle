@@ -3,6 +3,7 @@
 #![dialect(Rust)]
 
 use crate::asynchronous::epoll::{ENDED, Epoll, OVER, READABLE, WRITABLE};
+use crate::eager::Eager;
 use crate::pool::locked;
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -60,14 +61,15 @@ impl Reactor {
         let reactor = Arc::new(Reactor { epoll: Epoll::new()?, waiting: Mutex::new(waiting) });
         let its_own = Arc::clone(&reactor);
         thread::Builder::new().name("redis".to_string()).spawn(move || {
+            let mut eager = Eager::new();
             loop {
-                its_own.turn();
+                its_own.turn(&mut eager);
             }
         })?;
         Ok(reactor)
     }
 
-    fn turn(&self) {
+    fn turn(&self, eager: &mut Eager) {
         let jobs = std::mem::take(&mut locked(&self.waiting).jobs);
         for job in jobs.into_values() {
             job.go_on();
@@ -82,7 +84,11 @@ impl Reactor {
                 Some(Duration::ZERO)
             }
         };
-        let ready = self.epoll.wait(time);
+        let found = match time {
+            Some(Duration::ZERO) => None,
+            _ => eager.find(|| self.epoll.wait(Some(Duration::ZERO))),
+        };
+        let ready = found.or_else(|| self.epoll.wait(time)).unwrap_or_default();
         for waker in self.take_ready(ready) {
             waker.wake();
         }

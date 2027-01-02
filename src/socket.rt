@@ -2,6 +2,7 @@
 
 #![dialect(Rust)]
 
+use crate::eager::Eager;
 use crate::error::{Error, Result};
 use crate::options::{Address, Options};
 use std::io::{self, ErrorKind, Read, Write};
@@ -103,13 +104,14 @@ fn reach(address: &str, timeout: Option<Duration>) -> Result<TcpStream> {
 /// A socket whose caller waits for it.
 pub(crate) struct Socket {
     plain: Plain,
+    eager: Eager,
 }
 
 impl Socket {
     pub(crate) fn connect(options: &Options) -> Result<Socket> {
         let plain = Plain::connect(&options.address, options.timeout)?;
         either!(&plain, inner => inner.set_write_timeout(options.timeout)?);
-        let mut socket = Socket { plain };
+        let mut socket = Socket { plain, eager: Eager::new() };
         socket.set_read_timeout(options.timeout)?;
         Ok(socket)
     }
@@ -119,7 +121,11 @@ impl Socket {
     }
 
     pub(crate) fn receive(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        self.plain.receive(buffer)
+        let Socket { plain, eager } = self;
+        match eager.find(|| plain.receive_now(buffer).transpose()) {
+            Some(outcome) => outcome,
+            None => plain.receive(buffer),
+        }
     }
 
     pub(crate) fn receive_now(&mut self, buffer: &mut [u8]) -> io::Result<Option<usize>> {

@@ -15,6 +15,7 @@ mod command;
 mod commands;
 mod connection;
 mod debugger;
+mod eager;
 mod encode;
 mod error;
 mod found;

@@ -3,7 +3,9 @@
 #![dialect(Rust)]
 
 use crate::asynchronous::reactor::Limit;
+use crate::eager::Eager;
 use crate::pool::locked;
+use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::future::Future;
 use std::io;
@@ -30,6 +32,12 @@ impl Wake for Alarm {
 
 impl Alarm {
     fn wait(&self) {
+        let mut eager = EAGER.get();
+        let found = eager.find(|| std::mem::take(&mut *locked(&self.is_rung)).then_some(()));
+        EAGER.set(eager);
+        if found.is_some() {
+            return;
+        }
         let mut is_rung = locked(&self.is_rung);
         while !*is_rung {
             is_rung = match self.rung.wait(is_rung) {
@@ -39,6 +47,11 @@ impl Alarm {
         }
         *is_rung = false;
     }
+}
+
+thread_local! {
+    /// For each `block_on`, since the last one knows best how long replies take.
+    static EAGER: Cell<Eager> = const { Cell::new(Eager::new()) };
 }
 
 /// Runs a future on this thread until it is done. Inside another future it would hold that one up.
